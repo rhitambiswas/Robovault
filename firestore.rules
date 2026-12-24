@@ -1,0 +1,151 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------- helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasProfile() {
+      return isSignedIn() && exists(userDocPath(request.auth.uid));
+    }
+
+    function myData() {
+      return get(userDocPath(request.auth.uid)).data;
+    }
+
+    // Account is approved if approvalStatus is 'approved' or omitted on legacy/admin docs.
+    function isApprovedData(data) {
+      return data.active == true &&
+        (!('approvalStatus' in data) || data.approvalStatus == 'approved');
+    }
+
+    function isApprovedUser() {
+      return hasProfile() && isApprovedData(myData());
+    }
+
+    function isAdmin() {
+      return isApprovedUser() && myData().role == 'admin';
+    }
+
+    // Fields a normal participant is allowed to update on their own profile.
+    function onlyProfileFieldsChanged() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['name', 'phone', 'rollNo', 'team', 'title', 'updatedAt']);
+    }
+
+    // Fields a newly verified participant may update to move from
+    // 'pending_verification' to 'pending' (awaiting admin approval).
+    function onlyEmailVerificationUpdated() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['emailVerified', 'approvalStatus', 'updatedAt']);
+    }
+
+    // ------------------------------------------------------------------ users
+    match /users/{userId} {
+      // Users can always read their own profile so the app can display
+      // verification/pending/rejected/deactivated status. Admins can read all profiles.
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+
+      // New participant self-registration:
+      // STRICT RULE: Must start inactive, unverified, and awaiting email verification
+      // before entering the admin approval queue. Cannot assign the 'admin' role.
+      allow create: if (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        request.resource.data.role == 'participant' &&
+        request.resource.data.active == false &&
+        request.resource.data.emailVerified == false &&
+        request.resource.data.approvalStatus == 'pending_verification' &&
+        request.resource.data.email.lower() == request.auth.token.email.lower()
+      ) || isAdmin();
+
+      // Admins can update any user (approve, reject, activate, deactivate, edit).
+      // A participant who just verified their email can move their own doc from
+      // 'pending_verification' -> 'pending' (still inactive until admin approves).
+      // Approved participants can only edit their own safe profile fields.
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        request.auth.token.email_verified == true &&
+        resource.data.role == 'participant' &&
+        resource.data.active == false &&
+        resource.data.approvalStatus == 'pending_verification' &&
+        onlyEmailVerificationUpdated() &&
+        request.resource.data.emailVerified == true &&
+        request.resource.data.approvalStatus == 'pending'
+      ) || (
+        isApprovedUser() &&
+        request.auth.uid == userId &&
+        onlyProfileFieldsChanged() &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.active == resource.data.active &&
+        request.resource.data.get('approvalStatus', 'approved') == resource.data.get('approvalStatus', 'approved')
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------- inventory
+    match /inventory/{itemId} {
+      allow read: if isApprovedUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------ allocations
+    match /allocations/{allocId} {
+      allow read: if isAdmin() || (isApprovedUser() && resource.data.participantId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    // --------------------------------------------------------- returnRequests
+    match /returnRequests/{reqId} {
+      allow read: if isAdmin() || (isApprovedUser() && resource.data.participantId == request.auth.uid);
+      allow create: if isApprovedUser() &&
+        request.resource.data.participantId == request.auth.uid &&
+        request.resource.data.status == 'pending';
+      allow update, delete: if isAdmin();
+    }
+
+    // --------------------------------------------------------------- finance
+    match /prizes/{prizeId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /purchases/{purchaseId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ---------------------------------------------------------- notifications
+    match /notifications/{notifId} {
+      allow read: if isAdmin() || (isApprovedUser() && resource.data.audience == request.auth.uid);
+      allow create: if isApprovedUser();
+      allow update: if isAdmin() || (
+        isApprovedUser() &&
+        resource.data.audience == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ----------------------------------------------------------- activity logs
+    match /logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isApprovedUser();
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------- settings
+    match /settings/{docId} {
+      allow read: if isApprovedUser();
+      allow write: if isAdmin();
+    }
+  }
+}
+
