@@ -73,8 +73,12 @@ function teamLogoSrc(settings) {
 }
 
 function memberPhotoSrc(member) {
+  // A photo uploaded for the card wins. Otherwise the card shows the
+  // member's profile avatar (Supabase link), cropped into the square box.
   const photo = String(member?.photo || '').trim();
-  return /^data:image\/(?:png|jpeg|webp);base64,/i.test(photo) ? photo : '';
+  if (/^data:image\/(?:png|jpeg|webp);base64,/i.test(photo)) return photo;
+  const avatar = String(member?.photoUrl || '').trim();
+  return /^https:\/\//i.test(avatar) ? avatar : '';
 }
 
 function cardFields(member, settings) {

@@ -25,6 +25,7 @@ import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { reviewReturnRequest } from '../../lib/services';
+import { canAccess } from '../../lib/permissions';
 import {
   CONDITIONS,
   CONDITION_LABELS,
@@ -131,6 +132,8 @@ function ReviewModal({ request, decision, onClose }) {
 }
 
 function RequestCard({ request, allocation, tab, onReview }) {
+  const { user } = useAuth();
+  const canEntry = canAccess(user, 'returns', 'entry');
   const pending = request.status === 'pending';
   const meta = STATUS_META[request.status] || STATUS_META.pending;
   return (
@@ -179,14 +182,16 @@ function RequestCard({ request, allocation, tab, onReview }) {
       </div>
 
       {pending ? (
-        <div className="mt-auto grid grid-cols-2 gap-2 pt-4">
-          <Button variant="secondary" size="md" onClick={() => onReview(request, 'reject')}>
-            <XCircle className="h-4 w-4" aria-hidden="true" /> Reject
-          </Button>
-          <Button variant="teal" size="md" onClick={() => onReview(request, 'approve')}>
-            <CheckCircle2 className="h-4 w-4" aria-hidden="true" /> Approve
-          </Button>
-        </div>
+        canEntry ? (
+          <div className="mt-auto grid grid-cols-2 gap-2 pt-4">
+            <Button variant="secondary" size="md" onClick={() => onReview(request, 'reject')}>
+              <XCircle className="h-4 w-4" aria-hidden="true" /> Reject
+            </Button>
+            <Button variant="teal" size="md" onClick={() => onReview(request, 'approve')}>
+              <CheckCircle2 className="h-4 w-4" aria-hidden="true" /> Approve
+            </Button>
+          </div>
+        ) : null
       ) : (
         <div className="mt-auto pt-4">
           <div className="rounded-xl bg-slate-50 px-3.5 py-2.5 text-[12px] leading-relaxed text-slate-600">

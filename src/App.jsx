@@ -1,6 +1,7 @@
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { ArrowLeft, Compass, LogIn, ShieldCheck } from 'lucide-react';
 import { useAuth, homeFor } from './context/AuthContext';
+import { canAccess, firstAdminPath, isStaffUser } from './lib/permissions';
 import { Logo } from './components/Logo';
 import { buttonClasses } from './components/ui';
 
@@ -24,6 +25,8 @@ import Purchases from './pages/admin/Purchases';
 import Reports from './pages/admin/Reports';
 import ActivityLogs from './pages/admin/ActivityLogs';
 import Settings from './pages/admin/Settings';
+import Bags from './pages/admin/Bags';
+import BagDetails from './pages/admin/BagDetails';
 
 import ParticipantLayout from './layouts/ParticipantLayout';
 import ParticipantDashboard from './pages/participant/Dashboard';
@@ -58,6 +61,47 @@ function RequireRole({ role, children }) {
     return <Navigate to={homeFor(user)} replace />;
   }
   return children;
+}
+
+function LoadingScreen() {
+  return (
+    <div className="flex min-h-dvh items-center justify-center bg-[#F5F7FB] px-4">
+      <div className="flex flex-col items-center gap-3 text-center">
+        <div className="h-9 w-9 animate-spin rounded-full border-2 border-blue-200 border-t-blue-600" aria-hidden="true" />
+        <p className="text-sm font-medium text-slate-500">Connecting to RoboVault…</p>
+      </div>
+    </div>
+  );
+}
+
+/** Admin workspace gate: main admin, or a participant with delegated access. */
+function RequireAdminArea({ children }) {
+  const { user, loading } = useAuth();
+  const location = useLocation();
+  if (loading) return <LoadingScreen />;
+  if (!user) {
+    const from = `${location.pathname}${location.search}`;
+    return <Navigate to="/login" replace state={{ from }} />;
+  }
+  if (!isStaffUser(user)) return <Navigate to={homeFor(user)} replace />;
+  return children;
+}
+
+/** Allow one admin section only when the user has access to it. */
+function RequireModule({ module, children }) {
+  const { user } = useAuth();
+  if (!user) return <Navigate to="/login" replace />;
+  if (!canAccess(user, module, 'view')) {
+    return <Navigate to={firstAdminPath(user) || homeFor(user)} replace />;
+  }
+  return children;
+}
+
+/** `/admin` opens Overview for the main admin and the first allowed page for staff. */
+function AdminHome() {
+  const { user } = useAuth();
+  if (user?.role === 'admin') return <Overview />;
+  return <Navigate to={firstAdminPath(user) || '/app'} replace />;
 }
 
 function NotFound() {
@@ -118,27 +162,33 @@ export default function App() {
       <Route
         path="/admin"
         element={
-          <RequireRole role="admin">
+          <RequireAdminArea>
             <AdminLayout />
-          </RequireRole>
+          </RequireAdminArea>
         }
       >
-        <Route index element={<Overview />} />
-        <Route path="inventory" element={<Inventory />} />
-        <Route path="add-item" element={<AddItem />} />
-        <Route path="labels" element={<LabelSheet />} />
-        <Route path="id-cards" element={<IdCards />} />
-        <Route path="scan" element={<Scanner />} />
-        <Route path="allocations" element={<Allocations />} />
-        <Route path="carry" element={<CarryLists />} />
-        <Route path="event-roster" element={<EventRoster />} />
-        <Route path="participants" element={<Participants />} />
-        <Route path="returns" element={<Returns />} />
-        <Route path="finance" element={<Finance />} />
-        <Route path="purchases" element={<Purchases />} />
-        <Route path="reports" element={<Reports />} />
-        <Route path="logs" element={<ActivityLogs />} />
-        <Route path="settings" element={<Settings />} />
+        <Route index element={<AdminHome />} />
+        <Route path="inventory" element={<RequireModule module="inventory"><Inventory /></RequireModule>} />
+        <Route path="add-item" element={<RequireModule module="inventory"><AddItem /></RequireModule>} />
+        <Route path="labels" element={<RequireModule module="inventory"><LabelSheet /></RequireModule>} />
+        <Route path="id-cards" element={<RequireModule module="id-cards"><IdCards /></RequireModule>} />
+        <Route path="scan" element={<RequireModule module="scanner"><Scanner /></RequireModule>} />
+        <Route path="allocations" element={<RequireModule module="allocations"><Allocations /></RequireModule>} />
+        <Route path="carry" element={<RequireModule module="carry"><CarryLists /></RequireModule>} />
+        <Route path="event-roster" element={<RequireModule module="event-roster"><EventRoster /></RequireModule>} />
+        <Route path="participants" element={<RequireModule module="participants"><Participants /></RequireModule>} />
+        <Route path="returns" element={<RequireModule module="returns"><Returns /></RequireModule>} />
+        <Route path="finance" element={<RequireModule module="finance"><Finance /></RequireModule>} />
+        <Route path="purchases" element={<RequireModule module="purchases"><Purchases /></RequireModule>} />
+        <Route path="reports" element={<RequireModule module="reports"><Reports /></RequireModule>} />
+        <Route path="bags" element={<RequireModule module="bags"><Bags initialTab="all" /></RequireModule>} />
+        <Route path="bags/:bagId" element={<RequireModule module="bags"><BagDetails /></RequireModule>} />
+        <Route path="bag-registration" element={<RequireModule module="bags"><Bags initialTab="register" /></RequireModule>} />
+        <Route path="bag-scanner" element={<RequireModule module="bags"><Bags initialTab="scanner" /></RequireModule>} />
+        <Route path="bag-contents" element={<RequireModule module="bags"><Bags initialTab="contents" /></RequireModule>} />
+        <Route path="bag-reports" element={<RequireModule module="bags"><Bags initialTab="reports" /></RequireModule>} />
+        <Route path="logs" element={<RequireModule module="logs"><ActivityLogs /></RequireModule>} />
+        <Route path="settings" element={<RequireModule module="settings"><Settings /></RequireModule>} />
         <Route path="*" element={<Navigate to="/admin" replace />} />
       </Route>
 

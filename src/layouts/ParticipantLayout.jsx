@@ -11,6 +11,7 @@ import {
   LogOut,
   Package,
   PackageCheck,
+  ShieldCheck,
   Undo2,
   User,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../lib/store';
 import { unreadCountFor } from '../lib/metrics';
 import { cn } from '../lib/utils';
+import { levelMeta, modulesWithAccess } from '../lib/permissions';
 
 const NAV_ITEMS = [
   { to: '/app', label: 'Dashboard', icon: LayoutDashboard, end: true },
@@ -47,6 +49,10 @@ export default function ParticipantLayout() {
   const pendingRequests = useMemo(
     () => state.returnRequests.filter((r) => r.participantId === user?.id && r.status === 'pending').length,
     [state.returnRequests, user?.id],
+  );
+  const staffModules = useMemo(
+    () => (user?.role === 'admin' ? [] : modulesWithAccess(user)),
+    [user],
   );
   const navigate = useNavigate();
   const location = useLocation();
@@ -88,13 +94,17 @@ export default function ParticipantLayout() {
         </div>
 
         <div className="px-4 pt-4">
-          <div className="flex items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/80 p-3">
-            <Avatar name={user?.name} size="md" tone="teal" />
+          <Link
+            to="/app/profile"
+            title="Open profile"
+            className="flex items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/80 p-3 transition hover:border-blue-200 hover:bg-blue-50/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+          >
+            <Avatar name={user?.name} photo={user?.photoUrl || user?.photo} size="md" tone="teal" />
             <div className="min-w-0">
               <p className="truncate text-[13px] font-semibold text-navy-900">{user?.name}</p>
               <p className="truncate text-[11px] text-slate-500">{user?.title || 'Team Member'} · {user?.rollNo}</p>
             </div>
-          </div>
+          </Link>
         </div>
 
         <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4" aria-label="Participant sections">
@@ -129,6 +139,35 @@ export default function ParticipantLayout() {
               </NavLink>
             );
           })}
+
+          {staffModules.length > 0 && (
+            <>
+              <p className="mb-2 mt-5 px-3 text-[10.5px] font-bold uppercase tracking-[0.14em] text-slate-400">Admin tools</p>
+              {staffModules.map((mod) => (
+                <NavLink
+                  key={mod.key}
+                  to={mod.path}
+                  className={({ isActive }) =>
+                    cn(
+                      'group relative flex min-h-[44px] items-center gap-3 rounded-xl px-3 text-sm font-medium transition-colors',
+                      isActive ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-50 hover:text-navy-900',
+                    )
+                  }
+                >
+                  {({ isActive }) => (
+                    <>
+                      {isActive && <span className="absolute left-0 top-1/2 h-5 w-1 -translate-y-1/2 rounded-r-full bg-blue-600" aria-hidden="true" />}
+                      <ShieldCheck className={cn('h-[18px] w-[18px] shrink-0', isActive ? 'text-blue-600' : 'text-slate-400 group-hover:text-navy-700')} aria-hidden="true" />
+                      <span className="flex-1 truncate">{mod.label}</span>
+                      <span className="shrink-0 rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-bold text-blue-700">
+                        {levelMeta(mod.level)?.label || mod.level}
+                      </span>
+                    </>
+                  )}
+                </NavLink>
+              ))}
+            </>
+          )}
         </nav>
 
         <div className="shrink-0 space-y-1 border-t border-slate-100 p-3">
@@ -186,7 +225,7 @@ export default function ParticipantLayout() {
                 aria-expanded={profileOpen}
                 aria-label="Account menu"
               >
-                <Avatar name={user?.name} size="sm" tone="teal" />
+                <Avatar name={user?.name} photo={user?.photoUrl || user?.photo} size="sm" tone="teal" />
                 <span className="hidden text-left lg:block">
                   <span className="block max-w-[130px] truncate text-[13px] font-semibold leading-tight text-navy-900">{user?.name}</span>
                   <span className="block text-[11px] leading-tight text-slate-500">Participant</span>

@@ -34,10 +34,40 @@ service cloud.firestore {
       return isApprovedUser() && myData().role == 'admin';
     }
 
+    // ------------------------------------------- delegated admin access
+    // The main admin can store permissions on a participant profile:
+    // permissions = { finance: 'view' | 'entry' | 'full', scanner: 'entry', ... }
+    // Only the main admin can change this field.
+    function myPermissions() {
+      return hasProfile() ? myData().get('permissions', {}) : {};
+    }
+
+    function permissionLevel(module) {
+      return myPermissions().get(module, '');
+    }
+
+    // True for the main admin or any participant with at least one permission.
+    function hasStaffAccess() {
+      return isApprovedUser() && (isAdmin() || myPermissions().size() > 0);
+    }
+
+    function canView(module) {
+      return isAdmin() || (isApprovedUser() && permissionLevel(module) in ['view', 'entry', 'full']);
+    }
+
+    function canEnter(module) {
+      return isAdmin() || (isApprovedUser() && permissionLevel(module) in ['entry', 'full']);
+    }
+
+    function canManage(module) {
+      return isAdmin() || (isApprovedUser() && permissionLevel(module) == 'full');
+    }
+
     // Fields a normal participant is allowed to update on their own profile.
+    // Note: 'permissions' is NOT here, so a participant can never give access to themselves.
     function onlyProfileFieldsChanged() {
       return request.resource.data.diff(resource.data).affectedKeys()
-        .hasOnly(['name', 'phone', 'rollNo', 'team', 'title', 'updatedAt']);
+        .hasOnly(['name', 'phone', 'photoUrl', 'photoPath', 'updatedAt']);
     }
 
     // Fields a newly verified participant may update to move from
@@ -47,15 +77,23 @@ service cloud.firestore {
         .hasOnly(['emailVerified', 'approvalStatus', 'updatedAt']);
     }
 
+    // A staff member with Participants access can edit profiles, but cannot
+    // change roles or the permissions field.
+    function staffCanEditParticipant() {
+      return canEnter('participants') &&
+        request.resource.data.role == resource.data.role &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['permissions']);
+    }
+
     // ------------------------------------------------------------------ users
     match /users/{userId} {
-      // Users can always read their own profile so the app can display
-      // verification/pending/rejected/deactivated status. Admins can read all profiles.
-      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      // Users can always read their own profile. Admins and staff can read all profiles.
+      allow read: if isSignedIn() && (request.auth.uid == userId || hasStaffAccess());
 
       // New participant self-registration:
       // STRICT RULE: Must start inactive, unverified, and awaiting email verification
-      // before entering the admin approval queue. Cannot assign the 'admin' role.
+      // before entering the admin approval queue. Cannot assign the 'admin' role
+      // and cannot start with any permissions.
       allow create: if (
         isSignedIn() &&
         request.auth.uid == userId &&
@@ -63,13 +101,19 @@ service cloud.firestore {
         request.resource.data.active == false &&
         request.resource.data.emailVerified == false &&
         request.resource.data.approvalStatus == 'pending_verification' &&
-        request.resource.data.email.lower() == request.auth.token.email.lower()
-      ) || isAdmin();
+        request.resource.data.email.lower() == request.auth.token.email.lower() &&
+        request.resource.data.get('permissions', {}).size() == 0
+      ) || isAdmin() || (
+        canEnter('participants') &&
+        request.resource.data.role == 'participant' &&
+        request.resource.data.get('permissions', {}).size() == 0
+      );
 
-      // Admins can update any user (approve, reject, activate, deactivate, edit).
+      // Admins can update any user (approve, reject, activate, deactivate, edit, give access).
       // A participant who just verified their email can move their own doc from
       // 'pending_verification' -> 'pending' (still inactive until admin approves).
       // Approved participants can only edit their own safe profile fields.
+      // Staff with Participants access can edit profiles, without changing role or permissions.
       allow update: if isAdmin() || (
         isSignedIn() &&
         request.auth.uid == userId &&
@@ -87,46 +131,66 @@ service cloud.firestore {
         request.resource.data.role == resource.data.role &&
         request.resource.data.active == resource.data.active &&
         request.resource.data.get('approvalStatus', 'approved') == resource.data.get('approvalStatus', 'approved')
+      ) || (
+        hasStaffAccess() && staffCanEditParticipant()
       );
 
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() || canManage('participants');
     }
 
     // -------------------------------------------------------------- inventory
     match /inventory/{itemId} {
       allow read: if isApprovedUser();
-      allow create, update, delete: if isAdmin();
+      allow create: if isAdmin() || canEnter('inventory');
+      // Entry access to Inventory cannot edit stock. Scanner, allocations, returns,
+      // carry lists and bags update stock counts during their daily actions.
+      allow update: if isAdmin() || canManage('inventory') ||
+        canEnter('scanner') || canEnter('allocations') || canEnter('returns') ||
+        canEnter('carry') || canEnter('bags');
+      allow delete: if isAdmin() || canManage('inventory');
     }
 
     // ------------------------------------------------------------ allocations
     match /allocations/{allocId} {
-      allow read: if isAdmin() || (isApprovedUser() && resource.data.participantId == request.auth.uid);
-      allow create, update, delete: if isAdmin();
+      allow read: if isAdmin() || (isApprovedUser() && (
+        resource.data.participantId == request.auth.uid || hasStaffAccess()
+      ));
+      allow create, update, delete: if isAdmin() ||
+        canEnter('allocations') || canEnter('scanner') || canEnter('returns');
     }
 
     // --------------------------------------------------------- returnRequests
     match /returnRequests/{reqId} {
-      allow read: if isAdmin() || (isApprovedUser() && resource.data.participantId == request.auth.uid);
+      allow read: if isAdmin() || (isApprovedUser() && (
+        resource.data.participantId == request.auth.uid || hasStaffAccess()
+      ));
       allow create: if isApprovedUser() &&
         request.resource.data.participantId == request.auth.uid &&
         request.resource.data.status == 'pending';
-      allow update, delete: if isAdmin();
+      allow update, delete: if isAdmin() ||
+        canEnter('returns') || canEnter('scanner') || canEnter('allocations');
     }
 
     // --------------------------------------------------------------- finance
     match /prizes/{prizeId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin() || canView('finance');
+      allow create, update: if isAdmin() || canEnter('finance');
+      allow delete: if isAdmin() || canManage('finance');
     }
 
     match /purchases/{purchaseId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin() || canView('purchases') || canView('finance');
+      allow create, update: if isAdmin() || canEnter('purchases') || canEnter('finance');
+      allow delete: if isAdmin() || canManage('purchases') || canManage('finance');
     }
 
     // ---------------------------------------------------------- notifications
     match /notifications/{notifId} {
-      allow read: if isAdmin() || (isApprovedUser() && resource.data.audience == request.auth.uid);
+      allow read: if isAdmin() || (isApprovedUser() && (
+        resource.data.audience == request.auth.uid || hasStaffAccess()
+      ));
       allow create: if isApprovedUser();
-      allow update: if isAdmin() || (
+      allow update: if isAdmin() || hasStaffAccess() || (
         isApprovedUser() &&
         resource.data.audience == request.auth.uid &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
@@ -136,7 +200,7 @@ service cloud.firestore {
 
     // ----------------------------------------------------------- activity logs
     match /logs/{logId} {
-      allow read: if isAdmin();
+      allow read: if isAdmin() || canView('logs');
       allow create: if isApprovedUser();
       allow update, delete: if isAdmin();
     }
@@ -145,30 +209,56 @@ service cloud.firestore {
     match /carryLists/{listId} {
       // Approved participants can view event packing lists, college & location.
       allow read: if isApprovedUser();
-      allow create, update, delete: if isAdmin();
+      allow create, update: if isAdmin() || canEnter('carry');
+      allow delete: if isAdmin() || canManage('carry');
     }
 
     // ----------------------------------- permanent QR audit & revocation logs
     match /deletedItems/{docId} {
-      allow read, create: if isAdmin();
+      allow read: if isAdmin() || canView('inventory');
+      allow create: if isAdmin() || canEnter('inventory');
       allow update, delete: if false;
     }
 
     match /canceledIdCards/{docId} {
-      allow read, create: if isAdmin();
+      allow read: if isAdmin() || canView('id-cards');
+      allow create: if isAdmin() || canEnter('id-cards');
       allow update, delete: if false;
     }
 
     match /qrRegistry/{docId} {
-      allow read, create: if isAdmin();
+      allow read: if isAdmin() || hasStaffAccess();
+      allow create: if isAdmin() || canEnter('inventory') || canEnter('id-cards') || canEnter('bags');
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------- bags
+    // Approved users may read bag records. Staff with Bag Management access can write.
+    match /bags/{bagId} {
+      allow read: if isApprovedUser();
+      allow create, update: if isAdmin() || canEnter('bags');
+      allow delete: if isAdmin() || canManage('bags');
+    }
+
+    // ------------------------------------------------------------- bagContents
+    match /bagContents/{contentId} {
+      allow read: if isAdmin() || canView('bags');
+      allow create, update: if isAdmin() || canEnter('bags');
+      allow delete: if isAdmin() || canManage('bags');
+    }
+
+    // ------------------------------------------------------------- bagAuditLogs
+    // Append-only audit trail for bag registration, allocation and removal.
+    match /bagAuditLogs/{logId} {
+      allow read: if isAdmin() || canView('bags');
+      allow create: if isAdmin() || canEnter('bags');
       allow update, delete: if false;
     }
 
     // ---------------------------------------------------------------- settings
     match /settings/{docId} {
       allow read: if isApprovedUser();
-      allow write: if isAdmin();
+      allow write: if isAdmin() || canManage('settings') || canManage('id-cards');
     }
   }
 }
-

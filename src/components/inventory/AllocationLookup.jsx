@@ -34,6 +34,7 @@ import {
 } from '../ui';
 import CameraErrorCard from './CameraErrorCard';
 import { useQrScanner } from '../../hooks/useQrScanner';
+import { playScanSound, unlockAudio, vibratePattern } from '../bags/BagScanFeedback';
 import { allocationStatus } from '../../lib/metrics';
 import {
   isMemberQrPayload,
@@ -201,6 +202,8 @@ export default function AllocationLookup({ state, onManage }) {
     setScanError(message);
     if (scanErrorTimer.current) clearTimeout(scanErrorTimer.current);
     scanErrorTimer.current = setTimeout(() => setScanError(''), 4000);
+    playScanSound('error');
+    vibratePattern('error');
   }, []);
 
   const showScanResult = useCallback((item, unit, source) => {
@@ -208,6 +211,10 @@ export default function AllocationLookup({ state, onManage }) {
     // same scan while it stays in view (which would close the person drill-down).
     // Manual lookups are not pinned: if the camera is resumed and sees the same
     // label, the result is upgraded to "QR verified".
+    if (source === 'qr') {
+      playScanSound('success');
+      vibratePattern('success');
+    }
     lastValidRef.current =
       source === 'qr' ? `${item.id}:${unit || 'base'}:${item.qrSalt || ''}` : '';
     lastInvalidRef.current = { text: '', at: 0 };
@@ -230,6 +237,10 @@ export default function AllocationLookup({ state, onManage }) {
   }, []);
 
   const showMemberScan = useCallback((member, source) => {
+    if (source === 'qr') {
+      playScanSound('success');
+      vibratePattern('success');
+    }
     lastValidRef.current =
       source === 'qr' ? `member:${member.id}:${member.idCardSalt || 'base'}` : '';
     lastInvalidRef.current = { text: '', at: 0 };
@@ -316,6 +327,7 @@ export default function AllocationLookup({ state, onManage }) {
   // The camera starts when "Who has what" opens and is released on unmount
   // (switching back to Scan & allocate).
   useEffect(() => {
+    unlockAudio();
     startCamera();
   }, [startCamera]);
 

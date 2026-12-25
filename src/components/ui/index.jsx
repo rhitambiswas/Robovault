@@ -404,7 +404,7 @@ export function Drawer({ open, onClose, title, description, children, footer, wi
 
 /* -------------------------------------------------------------- Misc bits */
 
-export function Avatar({ name = '', size = 'md', className, tone = 'auto' }) {
+export function Avatar({ name = '', photo = '', size = 'md', className, tone = 'auto' }) {
   const sizes = {
     xs: 'h-7 w-7 text-[10px]',
     sm: 'h-9 w-9 text-xs',
@@ -422,6 +422,14 @@ export function Avatar({ name = '', size = 'md', className, tone = 'auto' }) {
   ];
   const hash = [...String(name)].reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   const palette = tone === 'blue' ? palettes[0] : tone === 'teal' ? palettes[1] : palettes[hash % palettes.length];
+  const src = String(photo || '').trim();
+  if (src) {
+    return (
+      <span className={cn('inline-flex shrink-0 overflow-hidden rounded-full ring-1 ring-slate-200', sizes[size], className)}>
+        <img src={src} alt={name ? `${name} profile picture` : 'Profile picture'} className="h-full w-full object-cover" loading="lazy" />
+      </span>
+    );
+  }
   return (
     <span
       className={cn('inline-flex shrink-0 items-center justify-center rounded-full font-bold', sizes[size], palette, className)}
@@ -510,14 +518,17 @@ export function ConfirmDialog({ open, onClose, onConfirm, title, description, co
   );
 }
 
-export function PageHeader({ title, subtitle, actions, className }) {
+export function PageHeader({ title, subtitle, actions, avatar, className }) {
   return (
     <div className={cn('flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between', className)}>
-      <div className="min-w-0">
-        <h1 className="font-display text-[22px] font-extrabold leading-tight tracking-tight text-navy-900 sm:text-2xl lg:text-[28px]">
-          {title}
-        </h1>
-        {subtitle && <p className="mt-1 max-w-2xl text-sm leading-relaxed text-slate-500">{subtitle}</p>}
+      <div className="flex min-w-0 items-center gap-3">
+        {avatar && <div className="shrink-0">{avatar}</div>}
+        <div className="min-w-0">
+          <h1 className="font-display text-[22px] font-extrabold leading-tight tracking-tight text-navy-900 sm:text-2xl lg:text-[28px]">
+            {title}
+          </h1>
+          {subtitle && <p className="mt-1 max-w-2xl text-sm leading-relaxed text-slate-500">{subtitle}</p>}
+        </div>
       </div>
       {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
     </div>

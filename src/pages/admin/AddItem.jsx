@@ -48,6 +48,7 @@ const MAX_BULK = 20;
 let draftSeq = 0;
 const emptyDraft = () => ({
   key: `draft-${(draftSeq += 1)}`,
+  itemCode: '',
   name: '',
   category: '',
   trackingType: 'bulk',
@@ -56,12 +57,40 @@ const emptyDraft = () => ({
   unit: 'pcs',
   location: '',
   condition: 'new',
+  weight: '',
+  weightUnit: 'g',
 });
 
-function validateDraft(d) {
+/** Next free part number, counting saved items and rows in this batch. */
+function nextPartNumber(inventory, drafts) {
+  const codes = [...inventory.map((i) => i.itemCode), ...drafts.map((d) => d.itemCode)];
+  const max = codes.reduce((m, code) => {
+    const n = Number(String(code || '').replace(/\D/g, ''));
+    return Number.isFinite(n) ? Math.max(m, n) : m;
+  }, 1000);
+  return `RV-${max + 1}`;
+}
+
+function validateDraft(d, inventory = [], drafts = [], index = 0) {
   const e = {};
+  const code = String(d.itemCode || '').trim();
+  if (!code) e.itemCode = 'Part number is required.';
+  else if (code.length > 40) e.itemCode = 'Keep the part number under 40 characters.';
+  else if (code.includes('|')) e.itemCode = 'The part number cannot contain the | character.';
+  else if (inventory.some((i) => String(i.itemCode || '').trim().toLowerCase() === code.toLowerCase())) {
+    const owner = inventory.find((i) => String(i.itemCode || '').trim().toLowerCase() === code.toLowerCase());
+    e.itemCode = `Part number ${code} is already taken by ${owner?.name || 'another item'}.`;
+  } else if (
+    drafts.some((o, i) => i !== index && String(o.itemCode || '').trim().toLowerCase() === code.toLowerCase())
+  ) {
+    e.itemCode = `Part number ${code} is used by another row in this list.`;
+  }
   if (d.name.trim().length < 2) e.name = 'Enter an item name (at least 2 characters).';
   if (!d.category.trim()) e.category = 'Category is required.';
+  // Weight is mandatory for new items
+  if (String(d.weight ?? '').trim() === '' || !Number.isFinite(Number(d.weight)) || Number(d.weight) <= 0) {
+    e.weight = 'Enter a product weight greater than 0.';
+  }
   if (d.trackingType === 'bulk') {
     const qty = Number(d.quantityTotal);
     if (!Number.isInteger(qty) || qty < 1) e.quantityTotal = 'Whole number, at least 1.';
@@ -110,6 +139,23 @@ function BulkItemCard({ draft, index, total, categories, errors, onChange, onRem
             onChange={(e) => onChange('name', e.target.value)}
             placeholder="e.g. Arduino Uno R3"
             maxLength={80}
+            autoComplete="off"
+          />
+        </Field>
+
+        <Field
+          label="Part number / item code"
+          htmlFor={`bulk-code-${index}`}
+          required
+          error={errors?.itemCode}
+          hint="Auto-generated. Change it if needed — it must be unique."
+        >
+          <Input
+            id={`bulk-code-${index}`}
+            value={draft.itemCode}
+            onChange={(e) => onChange('itemCode', e.target.value)}
+            placeholder="e.g. RV-1004"
+            maxLength={40}
             autoComplete="off"
           />
         </Field>
@@ -195,6 +241,32 @@ function BulkItemCard({ draft, index, total, categories, errors, onChange, onRem
           </Field>
         )}
 
+        <Field label="Product Weight" htmlFor={`bulk-weight-${index}`} required error={errors?.weight}>
+          <Input
+            id={`bulk-weight-${index}`}
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="0.01"
+            value={draft.weight}
+            onChange={(e) => onChange('weight', e.target.value)}
+            autoComplete="off"
+            placeholder="e.g. 25"
+          />
+          <small className="text-[10px] text-slate-500">Weight of one unit</small>
+        </Field>
+
+        <Field label="Weight Unit" htmlFor={`bulk-weight-unit-${index}`} required>
+          <Select
+            id={`bulk-weight-unit-${index}`}
+            value={draft.weightUnit}
+            onChange={(e) => onChange('weightUnit', e.target.value)}
+          >
+            <option value="g">grams (g)</option>
+            <option value="kg">kilograms (kg)</option>
+          </Select>
+        </Field>
+
         {!individual && (
           <Field
             label="Low-stock threshold"
@@ -219,7 +291,7 @@ function BulkItemCard({ draft, index, total, categories, errors, onChange, onRem
   );
 }
 
-export default function AddItem() {
+export default function AddItem({ embedded = false, onClose, onCreated } = {}) {
   const navigate = useNavigate();
   const state = useStore();
   const { user } = useAuth();
@@ -230,12 +302,15 @@ export default function AddItem() {
   // ---- single item flow
   const formApi = useItemForm({
     onSaved: (saved) => {
-      navigate(`/admin/labels?items=${saved.id}&source=added`);
+      if (embedded) onCreated?.([saved.id]);
+      else navigate(`/admin/labels?items=${saved.id}&source=added`);
     },
   });
 
   // ---- bulk flow
-  const [drafts, setDrafts] = useState(() => [emptyDraft()]);
+  const [drafts, setDrafts] = useState(() => [
+    { ...emptyDraft(), itemCode: nextPartNumber(state.inventory, []) },
+  ]);
   const [draftErrors, setDraftErrors] = useState(() => [{}]);
   const [bulkSaving, setBulkSaving] = useState(false);
   const [addedIds, setAddedIds] = useState([]);
@@ -268,7 +343,10 @@ export default function AddItem() {
       toast.error(`You can add up to ${MAX_BULK} items at once.`);
       return;
     }
-    setDrafts((prev) => [...prev, emptyDraft()]);
+    setDrafts((prev) => [
+      ...prev,
+      { ...emptyDraft(), itemCode: nextPartNumber(state.inventory, prev) },
+    ]);
     setDraftErrors((prev) => [...prev, {}]);
     setTimeout(() => {
       const nextIndex = drafts.length;
@@ -283,7 +361,7 @@ export default function AddItem() {
 
   const submitBulk = (event) => {
     event?.preventDefault?.();
-    const nextErrors = drafts.map(validateDraft);
+    const nextErrors = drafts.map((d, index) => validateDraft(d, state.inventory, drafts, index));
     const firstBad = nextErrors.findIndex((e) => Object.keys(e).length > 0);
     if (firstBad !== -1) {
       setDraftErrors(nextErrors);
@@ -299,6 +377,7 @@ export default function AddItem() {
       const individual = d.trackingType === 'individual';
       const res = createItem(
         {
+          itemCode: d.itemCode.trim(),
           name: d.name.trim(),
           category: d.category.trim(),
           trackingType: d.trackingType,
@@ -308,6 +387,8 @@ export default function AddItem() {
           location: d.location.trim(),
           condition: d.condition,
           description: '',
+          weight: Number(d.weight),
+          weightUnit: d.weightUnit === 'kg' ? 'kg' : 'g',
         },
         user,
       );
@@ -320,7 +401,8 @@ export default function AddItem() {
       toast.success(
         `${created.length} item${created.length === 1 ? '' : 's'} added — QR labels are ready to print`,
       );
-      navigate(`/admin/labels?items=${created.map((i) => i.id).join(',')}&source=added`);
+      if (embedded) onCreated?.(created.map((i) => i.id));
+      else navigate(`/admin/labels?items=${created.map((i) => i.id).join(',')}&source=added`);
       return;
     }
 
@@ -346,15 +428,17 @@ export default function AddItem() {
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Add inventory items"
-        subtitle="Register a single component or several at once. Every new item gets a signed QR sticker you can print right away."
-        actions={
-          <Link to="/admin/inventory" className={buttonClasses({ variant: 'secondary', size: 'md' })}>
-            <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back to inventory
-          </Link>
-        }
-      />
+      {!embedded && (
+        <PageHeader
+          title="Add inventory items"
+          subtitle="Register a single component or several at once. Every new item gets a signed QR sticker you can print right away."
+          actions={
+            <Link to="/admin/inventory" className={buttonClasses({ variant: 'secondary', size: 'md' })}>
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back to inventory
+            </Link>
+          }
+        />
+      )}
 
       {/* Mode switch */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -406,9 +490,15 @@ export default function AddItem() {
             <form onSubmit={formApi.submit} noValidate className="px-4 pb-4 pt-4 sm:px-5 sm:pb-5">
               <ItemFormFields formApi={formApi} />
               <div className="mt-6 flex flex-col-reverse gap-2 border-t border-slate-100 pt-5 sm:flex-row sm:justify-end">
-                <Link to="/admin/inventory" className={buttonClasses({ variant: 'secondary', size: 'md' })}>
-                  Cancel
-                </Link>
+                {embedded ? (
+                  <Button type="button" variant="secondary" size="md" onClick={onClose}>
+                    Cancel
+                  </Button>
+                ) : (
+                  <Link to="/admin/inventory" className={buttonClasses({ variant: 'secondary', size: 'md' })}>
+                    Cancel
+                  </Link>
+                )}
                 <Button type="submit" loading={formApi.saving} className="w-full sm:w-auto">
                   Add item &amp; create QR label
                 </Button>
@@ -439,16 +529,28 @@ export default function AddItem() {
                       Their QR labels are ready to print on one sheet.
                     </span>
                   </p>
-                  <Link
-                    to={`/admin/labels?items=${addedIds.join(',')}&source=added`}
-                    className={buttonClasses({
-                      variant: 'secondary',
-                      size: 'sm',
-                      className: 'shrink-0 border-teal-200 bg-white text-teal-800 hover:bg-teal-50',
-                    })}
-                  >
-                    <QrCode className="h-3.5 w-3.5" aria-hidden="true" /> Open QR labels
-                  </Link>
+                  {embedded ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onCreated?.(addedIds)}
+                      className="shrink-0 border-teal-200 bg-white text-teal-800 hover:bg-teal-50"
+                    >
+                      <QrCode className="h-3.5 w-3.5" aria-hidden="true" /> Open QR labels
+                    </Button>
+                  ) : (
+                    <Link
+                      to={`/admin/labels?items=${addedIds.join(',')}&source=added`}
+                      className={buttonClasses({
+                        variant: 'secondary',
+                        size: 'sm',
+                        className: 'shrink-0 border-teal-200 bg-white text-teal-800 hover:bg-teal-50',
+                      })}
+                    >
+                      <QrCode className="h-3.5 w-3.5" aria-hidden="true" /> Open QR labels
+                    </Link>
+                  )}
                 </div>
               )}
 

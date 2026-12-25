@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -40,14 +41,29 @@ import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import {
   createItem,
+  damageRemoveItem,
   deleteItem,
   isOutsideRecipient,
   reissueItemQr,
   updateItem,
 } from '../../lib/services';
+import { useQrScanner } from '../../hooks/useQrScanner';
+import { playScanSound, unlockAudio, vibratePattern } from '../bags/BagScanFeedback';
 import { activeAllocationsFor, itemStatus, visibleAllocations } from '../../lib/metrics';
-import { labelMeta, printQrLabels, qrDataUrl, qrPayload, unitLabelLimit } from '../../lib/qr';
+import {
+  labelMeta,
+  manualLookup,
+  printQrLabels,
+  qrDataUrl,
+  qrPayload,
+  unitLabelLimit,
+  verifyQrPayload,
+} from '../../lib/qr';
+import { compressImageFile } from '../../lib/images';
+import { deleteItemImage, isItemImageStorageReady, uploadItemImage } from '../../lib/itemImages';
 import { StickerPreview, useLabelEntries } from './QrSticker';
+import { ItemPhotoField } from './ItemPhotoField';
+import { ItemImage } from './ItemImage';
 import {
   STATUS_META,
   CONDITIONS,
@@ -88,6 +104,7 @@ export function QrImage({ item, size = 240, className }) {
 function formFromItem(item, defaultMinStock = 5) {
   if (!item) {
     return {
+      itemCode: '',
       name: '',
       category: '',
       trackingType: 'bulk',
@@ -96,10 +113,13 @@ function formFromItem(item, defaultMinStock = 5) {
       unit: 'pcs',
       location: '',
       condition: 'new',
+      weight: '',
+      weightUnit: 'g',
       description: '',
     };
   }
   return {
+    itemCode: item.itemCode || '',
     name: item.name || '',
     category: item.category || '',
     trackingType: item.trackingType || 'bulk',
@@ -108,6 +128,8 @@ function formFromItem(item, defaultMinStock = 5) {
     unit: item.unit || 'pcs',
     location: item.location || '',
     condition: item.condition || 'good',
+    weight: item.weight !== undefined && item.weight !== null ? String(item.weight) : '',
+    weightUnit: item.weightUnit === 'kg' ? 'kg' : 'g',
     description: item.description || '',
   };
 }
@@ -116,9 +138,54 @@ export function useItemForm({ item = null, onSaved } = {}) {
   const state = useStore();
   const { user } = useAuth();
   const toast = useToast();
-  const [form, setForm] = useState(() => formFromItem(item, state.settings.defaultMinStock));
+  const [form, setForm] = useState(() => {
+    const base = formFromItem(item, state.settings.defaultMinStock);
+    if (!item && !base.itemCode) {
+      const max = state.inventory.reduce((m, it) => {
+        const n = Number(String(it.itemCode || '').replace(/\D/g, ''));
+        return Number.isFinite(n) ? Math.max(m, n) : m;
+      }, 1000);
+      base.itemCode = `RV-${max + 1}`;
+    }
+    return base;
+  });
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
+  const [imageData, setImageData] = useState(null);
+  const [imagePreview, setImagePreview] = useState(() => item?.imageUrl || '');
+  const [imageRemoved, setImageRemoved] = useState(false);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageError, setImageError] = useState('');
+
+  const applyImage = async (input) => {
+    setImageError('');
+    setImageBusy(true);
+    try {
+      let dataUrl;
+      if (typeof input === 'string') {
+        if (!/^data:image\/(?:jpeg|png|webp);base64,/i.test(input)) {
+          throw new Error('That photo format is not supported.');
+        }
+        dataUrl = input;
+      } else {
+        dataUrl = await compressImageFile(input, { maxSize: 1024, quality: 0.86, maxLength: 2000000 });
+      }
+      setImageData(dataUrl);
+      setImagePreview(dataUrl);
+      setImageRemoved(false);
+    } catch (err) {
+      setImageError(err?.message || 'Could not read that photo. Try a JPG, PNG or WebP file.');
+    } finally {
+      setImageBusy(false);
+    }
+  };
+
+  const removeImage = () => {
+    setImageData(null);
+    setImagePreview('');
+    setImageRemoved(true);
+    setImageError('');
+  };
 
   const categories = useMemo(
     () => [...new Set(state.inventory.map((i) => i.category))].sort((a, b) => a.localeCompare(b)),
@@ -135,6 +202,25 @@ export function useItemForm({ item = null, onSaved } = {}) {
     const e = {};
     if (form.name.trim().length < 2) e.name = 'Enter an item name (at least 2 characters).';
     if (!form.category.trim()) e.category = 'Choose an existing category or type a new one.';
+    if (!item) {
+      const code = String(form.itemCode || '').trim();
+      const owner = state.inventory.find(
+        (i) => String(i.itemCode || '').trim().toLowerCase() === code.toLowerCase(),
+      );
+      if (!code) e.itemCode = 'Part number / item code is required.';
+      else if (code.length > 40) e.itemCode = 'Keep the part number under 40 characters.';
+      else if (code.includes('|')) e.itemCode = 'The part number cannot contain the | character.';
+      else if (owner) {
+        e.itemCode = `Part number ${code} is already taken by ${owner.name}. Choose a different one.`;
+      }
+      const weightNum = Number(form.weight);
+      if (String(form.weight).trim() === '' || !Number.isFinite(weightNum) || weightNum <= 0) {
+        e.weight = 'Enter a product weight greater than 0.';
+      }
+    } else if (String(form.weight).trim() !== '') {
+      const weightNum = Number(form.weight);
+      if (!Number.isFinite(weightNum) || weightNum <= 0) e.weight = 'Product weight must be greater than 0.';
+    }
     if (form.trackingType === 'bulk') {
       const qty = Number(form.quantityTotal);
       if (!Number.isFinite(qty) || qty < 1 || !Number.isInteger(qty)) {
@@ -150,7 +236,7 @@ export function useItemForm({ item = null, onSaved } = {}) {
     return e;
   };
 
-  const submit = (event) => {
+  const submit = async (event) => {
     event?.preventDefault?.();
     const nextErrors = validate();
     if (Object.keys(nextErrors).length > 0) {
@@ -158,8 +244,40 @@ export function useItemForm({ item = null, onSaved } = {}) {
       toast.error('Please fix the highlighted fields.');
       return;
     }
+    if (imageData && !isItemImageStorageReady()) {
+      setImageError('Photo storage is not set up. Add your Supabase URL and key to the .env file, then restart the app.');
+      toast.error('Photo storage is not set up yet.');
+      return;
+    }
     const individual = form.trackingType === 'individual';
+    let imageUrl = item?.imageUrl || '';
+    let imagePath = item?.imagePath || '';
+    let oldImageToDelete = '';
+    if (imageRemoved) {
+      if (item?.imagePath) oldImageToDelete = item.imagePath;
+      imageUrl = '';
+      imagePath = '';
+    }
+    setSaving(true);
+    if (imageData) {
+      try {
+        const uploaded = await uploadItemImage(
+          imageData,
+          item?.id || `${String(form.itemCode || form.name || 'item').trim()}-${Date.now()}`,
+        );
+        if (item?.imagePath && item.imagePath !== uploaded.path) oldImageToDelete = item.imagePath;
+        imageUrl = uploaded.url;
+        imagePath = uploaded.path;
+      } catch (err) {
+        setSaving(false);
+        const message = err?.message || 'Could not upload the photo. Please try again.';
+        setImageError(message);
+        toast.error(message);
+        return;
+      }
+    }
     const payload = {
+      ...(item ? {} : { itemCode: String(form.itemCode || '').trim() }),
       name: form.name.trim(),
       category: form.category.trim(),
       trackingType: form.trackingType,
@@ -169,19 +287,42 @@ export function useItemForm({ item = null, onSaved } = {}) {
       location: form.location.trim(),
       condition: form.condition,
       description: form.description.trim(),
+      ...(String(form.weight).trim() !== ''
+        ? { weight: Number(form.weight), weightUnit: form.weightUnit === 'kg' ? 'kg' : 'g' }
+        : {}),
+      imageUrl,
+      imagePath,
     };
-    setSaving(true);
     const result = item ? updateItem(item.id, payload, user) : createItem(payload, user);
     setSaving(false);
     if (!result.ok) {
       toast.error(result.error);
       return;
     }
+    if (oldImageToDelete && oldImageToDelete !== imagePath) deleteItemImage(oldImageToDelete);
+    setImageData(null);
+    setImageRemoved(false);
     toast.success(item ? `${payload.name} updated` : `${payload.name} added to inventory`);
     onSaved?.(result.item || { ...item, ...payload });
   };
 
-  return { form, setField, errors, categories, saving, submit, allocated, item };
+  return {
+    form,
+    setField,
+    errors,
+    categories,
+    saving,
+    submit,
+    allocated,
+    item,
+    imagePreview,
+    imageData,
+    imageRemoved,
+    imageBusy,
+    imageError,
+    applyImage,
+    removeImage,
+  };
 }
 
 export function ItemFormFields({ formApi }) {
@@ -191,6 +332,8 @@ export function ItemFormFields({ formApi }) {
 
   return (
     <div className="space-y-5">
+      <ItemPhotoField formApi={formApi} />
+
       <div className="grid gap-4 sm:grid-cols-2">
         <Field label="Item name" htmlFor="item-name" required error={errors.name} className="sm:col-span-2">
           <Input
@@ -200,6 +343,28 @@ export function ItemFormFields({ formApi }) {
             placeholder="e.g. Arduino Uno R3"
             maxLength={80}
             autoComplete="off"
+          />
+        </Field>
+
+        <Field
+          label="Part number / item code"
+          htmlFor="item-code"
+          required={!item}
+          error={errors.itemCode}
+          hint={
+            item
+              ? 'The part number cannot change after QR labels are printed.'
+              : 'Pre-filled with the next free code. Edit it before saving if needed.'
+          }
+        >
+          <Input
+            id="item-code"
+            value={form.itemCode}
+            onChange={(e) => setField('itemCode', e.target.value)}
+            disabled={Boolean(item)}
+            maxLength={40}
+            autoComplete="off"
+            placeholder="e.g. RV-1001"
           />
         </Field>
 
@@ -225,6 +390,33 @@ export function ItemFormFields({ formApi }) {
             {CONDITIONS.map((c) => (
               <option key={c} value={c}>{CONDITION_LABELS[c]}</option>
             ))}
+          </Select>
+        </Field>
+
+        <Field
+          label="Product weight"
+          htmlFor="item-weight"
+          required={!item}
+          error={errors.weight}
+          hint={item ? 'Leave blank to keep the current weight.' : 'Weight of one unit. Required for new items.'}
+        >
+          <Input
+            id="item-weight"
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="0.01"
+            value={form.weight}
+            onChange={(e) => setField('weight', e.target.value)}
+            autoComplete="off"
+            placeholder="e.g. 25"
+          />
+        </Field>
+
+        <Field label="Weight unit" htmlFor="item-weight-unit" required={!item}>
+          <Select id="item-weight-unit" value={form.weightUnit} onChange={(e) => setField('weightUnit', e.target.value)}>
+            <option value="g">grams (g)</option>
+            <option value="kg">kilograms (kg)</option>
           </Select>
         </Field>
       </div>
@@ -356,8 +548,56 @@ export function ItemFormModal({ open, onClose, item = null }) {
 
 /* --------------------------------------------------------- item details */
 
+function ItemPhotoLightbox({ item, open, onClose }) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose?.();
+      }
+    };
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [open, onClose]);
+
+  if (!open || !item?.imageUrl) return null;
+
+  return createPortal(
+    <div className="fixed inset-0 z-[130] flex flex-col items-center justify-center gap-3 bg-navy-950/85 p-4">
+      <button
+        type="button"
+        className="absolute inset-0 h-full w-full cursor-zoom-out"
+        aria-label="Close enlarged photo"
+        onClick={onClose}
+      />
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Close dialog"
+        className="absolute right-4 top-4 z-10 flex h-10 w-10 items-center justify-center rounded-xl bg-white/95 text-slate-600 shadow-lift transition hover:bg-white hover:text-navy-900"
+      >
+        <span aria-hidden="true" className="text-xl leading-none">×</span>
+      </button>
+      <img
+        src={item.imageUrl}
+        alt={`Photo of ${item.name}`}
+        className="relative z-10 max-h-[82dvh] max-w-[92vw] rounded-2xl object-contain shadow-lift"
+      />
+      <p className="relative z-10 text-center text-xs font-medium text-white/80">{item.name}</p>
+    </div>,
+    document.body,
+  );
+}
+
 export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArchive, onRestore, onDelete }) {
   const state = useStore();
+  const [photoOpen, setPhotoOpen] = useState(false);
   const status = itemStatus(item);
   const statusMeta = STATUS_META[status] || STATUS_META.available;
   const allocated = item.quantityTotal - item.quantityAvailable;
@@ -367,6 +607,7 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
   const pctAvailable = item.quantityTotal ? (item.quantityAvailable / item.quantityTotal) * 100 : 0;
 
   return (
+    <>
     <Modal
       open={open}
       onClose={onClose}
@@ -413,7 +654,7 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
 
         {/* Stock card */}
         <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4">
-          <div className="flex items-start justify-between gap-4">
+          <div className="flex items-start justify-between gap-3">
             <div>
               <p className="text-xs font-medium text-slate-500">Available now</p>
               <p className="mt-1 font-display text-3xl font-extrabold leading-none tracking-tight text-navy-900">
@@ -421,7 +662,39 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
                 <span className="ml-1.5 text-sm font-semibold text-slate-400">of {item.quantityTotal} {item.unit}</span>
               </p>
             </div>
-            <QrImage item={item} size={72} className="!rounded-xl border border-slate-200" />
+            <div className="flex shrink-0 items-start gap-3">
+              <QrImage item={item} size={64} className="!rounded-xl border border-slate-200" />
+              {item.imageUrl ? (
+                <button
+                  type="button"
+                  onClick={() => setPhotoOpen(true)}
+                  aria-label={`Enlarge photo of ${item.name}`}
+                  className="group relative block shrink-0 cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-slate-200 transition hover:ring-2 hover:ring-blue-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                >
+                  <ItemImage
+                    item={item}
+                    plain
+                    sizeClass="h-32 w-32 sm:h-36 sm:w-36"
+                    roundedClass="rounded-xl"
+                    iconClass="h-7 w-7"
+                  />
+                  <span
+                    className="pointer-events-none absolute bottom-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-lg bg-navy-950/60 text-white opacity-90 transition group-hover:opacity-100"
+                    aria-hidden="true"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                  </span>
+                </button>
+              ) : (
+                <ItemImage
+                  item={item}
+                  plain
+                  sizeClass="h-32 w-32 sm:h-36 sm:w-36"
+                  roundedClass="rounded-xl"
+                  iconClass="h-7 w-7"
+                />
+              )}
+            </div>
           </div>
           <ProgressBar value={pctAvailable} tone={status === 'out' ? 'red' : status === 'low' ? 'amber' : 'teal'} className="mt-3 h-2" />
           <div className="mt-3 grid grid-cols-3 gap-2 text-center">
@@ -449,6 +722,13 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
             ['Added on', formatDate(item.createdAt), null],
             ['Last updated', formatDateTime(item.updatedAt), null],
             ['Condition', conditionLabel(item.condition), Wrench],
+            [
+              'Product weight',
+              item.weight !== undefined && item.weight !== null && Number(item.weight) > 0
+                ? `${item.weight} ${item.weightUnit === 'kg' ? 'kg' : 'g'}`
+                : 'Weight not recorded',
+              null,
+            ],
           ].map(([label, value, Icon]) => (
             <div key={label} className="min-w-0">
               <dt className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
@@ -501,6 +781,8 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
         </div>
       </div>
     </Modal>
+    <ItemPhotoLightbox item={item} open={photoOpen} onClose={() => setPhotoOpen(false)} />
+    </>
   );
 }
 
@@ -898,5 +1180,284 @@ export function QrCodeModal({ item, open, onClose }) {
         confirmLabel="Reissue label"
       />
     </>
+  );
+}
+
+/* ------------------------------------------------------- damage / remove */
+
+export function DamageRemoveModal({ open, onClose, onDone }) {
+  const state = useStore();
+  const { user } = useAuth();
+  const toast = useToast();
+  const [code, setCode] = useState('');
+  const [targetId, setTargetId] = useState(null);
+  const [fallbackItem, setFallbackItem] = useState(null);
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState('');
+  const [reasonError, setReasonError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const lastScanRef = useRef({ text: '', at: 0 });
+
+  const liveItem = targetId ? state.inventory.find((i) => i.id === targetId) || fallbackItem : null;
+
+  function resolveText(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return { ok: false, error: 'Enter a part number, backup key or item ID.' };
+    if (text.startsWith('RVQR|')) {
+      const res = verifyQrPayload(
+        text,
+        (id) => state.inventory.find((i) => i.id === id),
+        { deletedItems: state.deletedItems },
+      );
+      if (!res.ok) return { ok: false, error: res.reason || 'This QR label is not valid.' };
+      return { ok: true, item: res.item };
+    }
+    const found = manualLookup(text, state);
+    if (!found) {
+      return {
+        ok: false,
+        error: `No item matches \u201c${text}\u201d. Check the part number (like RV-1001) or backup key (like BK-XXXX-XXXX).`,
+      };
+    }
+    return { ok: true, item: found.item };
+  }
+
+  function applyFound(raw) {
+    const res = resolveText(raw);
+    if (!res.ok) {
+      setError(res.error);
+      setTargetId(null);
+      playScanSound('error');
+      vibratePattern('error');
+      return;
+    }
+    setError('');
+    setReason('');
+    setReasonError('');
+    setTargetId(res.item.id);
+    setFallbackItem(res.item);
+    scanner.stop();
+    playScanSound('success');
+    vibratePattern('success');
+  }
+
+  const scanner = useQrScanner({
+    onDetected: (text) => {
+      const now = Date.now();
+      if (lastScanRef.current.text === text && now - lastScanRef.current.at < 2000) return;
+      lastScanRef.current = { text, at: now };
+      applyFound(text);
+    },
+  });
+
+  useEffect(() => {
+    if (!open) {
+      scanner.stop();
+      return;
+    }
+    unlockAudio();
+    setCode('');
+    setTargetId(null);
+    setFallbackItem(null);
+    setReason('');
+    setError('');
+    setReasonError('');
+    setBusy(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const close = () => {
+    scanner.stop();
+    onClose?.();
+  };
+
+  const clearTarget = () => {
+    setTargetId(null);
+    setFallbackItem(null);
+    setReason('');
+    setError('');
+    setReasonError('');
+  };
+
+  const submit = (event) => {
+    event?.preventDefault?.();
+    if (!liveItem) return;
+    const cleanReason = reason.trim();
+    if (cleanReason.length < 3) {
+      setReasonError('Enter a reason (at least 3 characters).');
+      return;
+    }
+    setBusy(true);
+    const res = damageRemoveItem(liveItem.id, cleanReason, user);
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      toast.error(res.error);
+      return;
+    }
+    playScanSound('success');
+    vibratePattern('success');
+    if (res.mode === 'reduced') {
+      toast.success(
+        `1 ${liveItem.unit || 'unit'} removed from ${liveItem.name} · ${res.remaining} left in stock`,
+      );
+    } else {
+      toast.success(`${liveItem.name} removed from inventory`);
+    }
+    onDone?.(res);
+    close();
+  };
+
+  const bulk = liveItem?.trackingType === 'bulk';
+  const total = Number(liveItem?.quantityTotal) || 0;
+  const available = Number(liveItem?.quantityAvailable) || 0;
+  const willReduce = bulk && total > 1;
+
+  return (
+    <Modal
+      open={open}
+      onClose={close}
+      title="Damage / remove item"
+      description="Scan the item QR label or type its part number or backup key. Then give a reason. The item leaves inventory automatically."
+      size="lg"
+    >
+      {!liveItem ? (
+        <div className="space-y-4">
+          <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-navy-950">
+            <div className="relative aspect-[4/3] w-full">
+              <video
+                ref={scanner.videoRef}
+                muted
+                playsInline
+                className={cn('h-full w-full object-cover', scanner.status === 'running' ? 'block' : 'hidden')}
+              />
+              {scanner.status !== 'running' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 p-5 text-center">
+                  <QrCode className="h-8 w-8 text-slate-400" aria-hidden="true" />
+                  <p className="max-w-xs text-xs leading-relaxed text-slate-300">
+                    {scanner.status === 'starting'
+                      ? 'Starting camera…'
+                      : scanner.status === 'error'
+                        ? scanner.error?.message || 'Camera is not available. Use the part number or backup key below.'
+                        : 'Point the camera at the item QR sticker.'}
+                  </p>
+                  {scanner.status !== 'starting' && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        unlockAudio();
+                        scanner.start();
+                      }}
+                    >
+                      <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                      {scanner.status === 'error' ? 'Try camera again' : 'Open camera'}
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              applyFound(code);
+            }}
+          >
+            <Field
+              label="Part number, backup key or item ID"
+              htmlFor="dm-code"
+              hint="Example: RV-1001, BK-AB12-CD34 or an item ID."
+            >
+              <div className="flex gap-2">
+                <Input
+                  id="dm-code"
+                  value={code}
+                  onChange={(e) => {
+                    setCode(e.target.value);
+                    if (error) setError('');
+                  }}
+                  placeholder="RV-1001 or BK-AB12-CD34"
+                  autoComplete="off"
+                  className="min-w-0 flex-1"
+                />
+                <Button type="submit" variant="secondary" className="shrink-0">
+                  Find item
+                </Button>
+              </div>
+            </Field>
+          </form>
+
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl bg-rose-50 px-3.5 py-3 text-[13px] font-medium leading-relaxed text-rose-700"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          )}
+        </div>
+      ) : (
+        <form onSubmit={submit} className="space-y-4" noValidate>
+          <div className="rounded-2xl border border-rose-200 bg-rose-50/60 p-4">
+            <div className="flex items-start gap-3">
+              <ItemImage item={liveItem} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[14px] font-semibold text-navy-900">{liveItem.name}</p>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {liveItem.itemCode} · {bulk ? 'Bulk tracked' : 'Individual asset'} · {liveItem.location}
+                </p>
+                <p className="mt-1.5 text-[12.5px] font-semibold text-navy-900">
+                  Stock: {available} available / {total} {liveItem.unit || 'unit'}
+                </p>
+              </div>
+            </div>
+            <p className="mt-3 flex items-start gap-2 text-[12.5px] leading-relaxed text-rose-800">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              {willReduce
+                ? `This is bulk stock. Quantity will go from ${total} to ${total - 1} ${liveItem.unit || 'pcs'}.`
+                : 'This item will be removed from inventory. Its printed QR labels will stop working.'}
+            </p>
+          </div>
+
+          <Field label="Reason" htmlFor="dm-reason" required error={reasonError}>
+            <Textarea
+              id="dm-reason"
+              rows={3}
+              maxLength={300}
+              value={reason}
+              onChange={(e) => {
+                setReason(e.target.value);
+                if (reasonError) setReasonError('');
+              }}
+              placeholder="e.g. Motor driver burnt after a short circuit"
+            />
+          </Field>
+
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl bg-rose-50 px-3.5 py-3 text-[13px] font-medium leading-relaxed text-rose-700"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <div className="flex flex-col-reverse gap-2 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <Button type="button" variant="secondary" onClick={clearTarget} className="w-full sm:w-auto">
+              Scan another item
+            </Button>
+            <Button type="submit" variant="danger" loading={busy} className="w-full sm:w-auto">
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+              {willReduce ? `Remove 1 ${liveItem.unit || 'unit'}` : 'Remove from inventory'}
+            </Button>
+          </div>
+        </form>
+      )}
+    </Modal>
   );
 }

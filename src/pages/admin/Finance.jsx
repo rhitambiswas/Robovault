@@ -31,6 +31,7 @@ import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { addPrizeMoney, recordPurchase } from '../../lib/services';
+import { canAccess } from '../../lib/permissions';
 import { aggregate, ledger, monthlyFinance } from '../../lib/metrics';
 import {
   cn,
@@ -261,6 +262,8 @@ function FinanceStat({ icon: Icon, label, value, sub, tone = 'blue' }) {
 }
 
 export default function Finance() {
+  const { user } = useAuth();
+  const canEntry = canAccess(user, 'finance', 'entry');
   const state = useStore();
   const sym = state.settings.currency;
   const agg = useMemo(() => aggregate(state), [state]);
@@ -309,14 +312,16 @@ export default function Finance() {
         title="Finance"
         subtitle="Prize money, purchases and the remaining balance — every entry in one auditable ledger."
         actions={
-          <>
-            <Button variant="secondary" size="md" onClick={() => setPurchaseOpen(true)}>
-              <ReceiptText className="h-4 w-4" aria-hidden="true" /> Record purchase
-            </Button>
-            <Button size="md" onClick={() => setPrizeOpen(true)}>
-              <Plus className="h-4 w-4" aria-hidden="true" /> Add prize money
-            </Button>
-          </>
+          canEntry ? (
+            <>
+              <Button variant="secondary" size="md" onClick={() => setPurchaseOpen(true)}>
+                <ReceiptText className="h-4 w-4" aria-hidden="true" /> Record purchase
+              </Button>
+              <Button size="md" onClick={() => setPrizeOpen(true)}>
+                <Plus className="h-4 w-4" aria-hidden="true" /> Add prize money
+              </Button>
+            </>
+          ) : null
         }
       />
 

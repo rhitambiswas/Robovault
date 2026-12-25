@@ -39,6 +39,7 @@ import { seedSampleDataToFirestore } from '../../lib/firestoreSync';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { updateSettings } from '../../lib/services';
+import { canAccess } from '../../lib/permissions';
 import { cn, formatDateTime } from '../../lib/utils';
 
 const CURRENCIES = [
@@ -82,6 +83,7 @@ export default function Settings() {
   const state = useStore();
   const settings = state.settings;
   const { user, logout } = useAuth();
+  const canManage = canAccess(user, 'settings', 'full');
   const toast = useToast();
   const navigate = useNavigate();
 
@@ -211,10 +213,12 @@ export default function Settings() {
         title="Settings"
         subtitle="Configure your workspace identity, currency display, stock defaults and alert preferences."
         actions={
-          <Button type="submit" form="workspace-settings-form" size="md" loading={saving} disabled={!dirty || saving}>
-            <Save className="h-4 w-4" aria-hidden="true" />
-            Save changes
-          </Button>
+          canManage ? (
+            <Button type="submit" form="workspace-settings-form" size="md" loading={saving} disabled={!dirty || saving}>
+              <Save className="h-4 w-4" aria-hidden="true" />
+              Save changes
+            </Button>
+          ) : null
         }
       />
 
@@ -294,14 +298,16 @@ export default function Settings() {
                 <p className="text-xs leading-relaxed text-slate-500">
                   {dirty ? 'You have unsaved changes to your workspace profile.' : 'Workspace profile is up to date.'}
                 </p>
-                <div className="flex flex-col gap-2 min-[420px]:flex-row">
-                  <Button variant="secondary" size="md" onClick={discard} disabled={!dirty || saving}>
-                    Discard
-                  </Button>
-                  <Button type="submit" size="md" loading={saving} disabled={!dirty || saving}>
-                    <Save className="h-4 w-4" aria-hidden="true" /> Save changes
-                  </Button>
-                </div>
+                {canManage && (
+                  <div className="flex flex-col gap-2 min-[420px]:flex-row">
+                    <Button variant="secondary" size="md" onClick={discard} disabled={!dirty || saving}>
+                      Discard
+                    </Button>
+                    <Button type="submit" size="md" loading={saving} disabled={!dirty || saving}>
+                      <Save className="h-4 w-4" aria-hidden="true" /> Save changes
+                    </Button>
+                  </div>
+                )}
               </div>
             </form>
           </Card>
@@ -328,6 +334,7 @@ export default function Settings() {
                           onChange={(next) => toggleSetting(toggle, next)}
                           label={toggle.label}
                           description={toggle.description}
+                          disabled={!canManage}
                         />
                       </div>
                     </div>
@@ -405,7 +412,7 @@ export default function Settings() {
                   <p className="truncate font-display text-[16px] font-bold text-navy-900">{user?.name}</p>
                   <p className="truncate text-[12.5px] text-slate-500">{user?.email}</p>
                   <div className="mt-2 flex flex-wrap gap-1.5">
-                    <Badge tone="navy">Administrator</Badge>
+                    <Badge tone="navy">{user?.role === 'admin' ? 'Administrator' : 'Staff access'}</Badge>
                     <Badge tone="teal" dot>Active</Badge>
                   </div>
                 </div>

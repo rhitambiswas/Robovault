@@ -32,6 +32,7 @@ import {
   ConfirmDialog,
   Field,
   Input,
+  Modal,
   PageHeader,
   buttonClasses,
 } from '../../components/ui';
@@ -39,6 +40,7 @@ import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { updateOwnProfile } from '../../lib/services';
+import ProfilePhotoActions from '../../components/participant/ProfilePhotoActions';
 import { eventMeta, eventTone } from '../../lib/events';
 import { cn, formatDate } from '../../lib/utils';
 
@@ -46,8 +48,6 @@ function formFromUser(user) {
   return {
     name: user?.name || '',
     phone: user?.phone || '',
-    rollNo: user?.rollNo || '',
-    team: user?.team || '',
     title: user?.title || '',
   };
 }
@@ -63,6 +63,7 @@ export default function Profile() {
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
   const [logoutOpen, setLogoutOpen] = useState(false);
+  const [photoOpen, setPhotoOpen] = useState(false);
 
   // Keep the draft in sync with the store while not actively editing.
   useEffect(() => {
@@ -108,12 +109,10 @@ export default function Profile() {
     if (name.length < 2) next.name = 'Enter your full name (at least 2 characters).';
     if (name.length > 60) next.name = 'Keep your name under 60 characters.';
     const phone = form.phone.trim();
-    if (phone && (phone.replace(/\D/g, '').length < 7 || phone.replace(/\D/g, '').length > 15)) {
-      next.phone = 'Enter a valid phone number (7–15 digits) or leave it blank.';
+    const phoneChanged = phone !== String(user?.phone || '').trim();
+    if (phoneChanged && phone.replace(/\D/g, '').length !== 10) {
+      next.phone = 'Enter a 10-digit mobile number.';
     }
-    if (form.rollNo.trim().length > 20) next.rollNo = 'Keep your roll / member ID under 20 characters.';
-    if (form.team.trim().length > 40) next.team = 'Keep your sub-team name under 40 characters.';
-    if (form.title.trim().length > 50) next.title = 'Keep your role title under 50 characters.';
     return next;
   };
 
@@ -128,10 +127,7 @@ export default function Profile() {
     setSaving(true);
     const res = updateOwnProfile(user.id, {
       name: form.name.trim(),
-      phone: form.phone.trim(),
-      rollNo: form.rollNo.trim(),
-      team: form.team.trim(),
-      title: form.title.trim(),
+      phone: form.phone.replace(/\D/g, ''),
     });
     setSaving(false);
     if (!res.ok) {
@@ -154,10 +150,7 @@ export default function Profile() {
     const base = formFromUser(user);
     return (
       form.name.trim() !== base.name.trim() ||
-      form.phone.trim() !== base.phone.trim() ||
-      form.rollNo.trim() !== base.rollNo.trim() ||
-      form.team.trim() !== base.team.trim() ||
-      form.title.trim() !== base.title.trim()
+      form.phone.trim() !== base.phone.trim()
     );
   }, [form, user]);
 
@@ -167,7 +160,7 @@ export default function Profile() {
     <div className="space-y-5">
       <PageHeader
         title="Profile"
-        subtitle="Your participant identity in the lab workspace — keep your contact details and sub-team up to date for the admin."
+        subtitle="Your participant identity in the lab workspace — keep your contact details up to date for the admin."
         actions={
           editing ? (
             <>
@@ -191,7 +184,15 @@ export default function Profile() {
         <div className="relative border-b border-slate-100 bg-gradient-to-br from-blue-50 via-white to-teal-50/60 px-4 py-5 sm:px-6 sm:py-6">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-center gap-4">
-              <Avatar name={user.name} size="xl" tone="blue" className="ring-4 ring-white shadow-card" />
+              <button
+                type="button"
+                onClick={() => setPhotoOpen(true)}
+                aria-label="View profile picture"
+                title="View profile picture"
+                className="shrink-0 rounded-full transition hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2"
+              >
+                <Avatar name={user.name} photo={user.photoUrl || user.photo} size="xl" tone="blue" className="ring-4 ring-white shadow-card" />
+              </button>
               <div className="min-w-0">
                 <h2 className="truncate font-display text-xl font-extrabold tracking-tight text-navy-900 sm:text-2xl">{user.name}</h2>
                 <p className="mt-0.5 truncate text-[13.5px] text-slate-600">
@@ -206,7 +207,9 @@ export default function Profile() {
               </div>
             </div>
 
-            <div className="grid shrink-0 grid-cols-2 gap-2 sm:min-w-[230px]">
+            <div className="flex shrink-0 flex-col gap-3 sm:items-end">
+              <ProfilePhotoActions user={user} />
+              <div className="grid grid-cols-2 gap-2 sm:min-w-[230px]">
               <div className="rounded-xl border border-white/80 bg-white/80 px-3 py-2.5 text-center shadow-soft backdrop-blur">
                 <p className="font-display text-lg font-extrabold leading-none text-navy-900">{stats.unitsHeld}</p>
                 <p className="mt-1 text-[10.5px] font-medium text-slate-500">Units held now</p>
@@ -214,6 +217,7 @@ export default function Profile() {
               <div className="rounded-xl border border-white/80 bg-white/80 px-3 py-2.5 text-center shadow-soft backdrop-blur">
                 <p className="font-display text-lg font-extrabold leading-none text-navy-900">{stats.returned}</p>
                 <p className="mt-1 text-[10.5px] font-medium text-slate-500">Returns completed</p>
+              </div>
               </div>
             </div>
           </div>
@@ -271,50 +275,21 @@ export default function Profile() {
                     <Input id="pf-email" value={user.email} disabled readOnly />
                   </Field>
 
-                  <Field label="Phone number" htmlFor="pf-phone" error={errors.phone} hint="Optional. Include country code if helpful.">
+                  <Field label="Mobile number" htmlFor="pf-phone" error={errors.phone} hint="10 digits without country code.">
                     <Input
                       id="pf-phone"
                       type="tel"
-                      inputMode="tel"
+                      inputMode="numeric"
                       value={form.phone}
-                      onChange={(e) => setField('phone', e.target.value)}
-                      placeholder="+91 98111 20345"
-                      maxLength={24}
+                      onChange={(e) => setField('phone', e.target.value.replace(/\D/g, '').slice(0, 10))}
+                      placeholder="10-digit mobile number"
+                      maxLength={10}
                       autoComplete="tel"
                     />
                   </Field>
 
-                  <Field label="Roll / member ID" htmlFor="pf-roll" error={errors.rollNo} hint="e.g. RV-014">
-                    <Input
-                      id="pf-roll"
-                      value={form.rollNo}
-                      onChange={(e) => setField('rollNo', e.target.value)}
-                      placeholder="RV-014"
-                      maxLength={20}
-                      autoComplete="off"
-                    />
-                  </Field>
-
-                  <Field label="Sub-team" htmlFor="pf-team" error={errors.team} hint="Which part of the robot do you work on?">
-                    <Input
-                      id="pf-team"
-                      value={form.team}
-                      onChange={(e) => setField('team', e.target.value)}
-                      placeholder="e.g. Mechanical"
-                      maxLength={40}
-                      autoComplete="off"
-                    />
-                  </Field>
-
-                  <Field label="Role / title" htmlFor="pf-title" error={errors.title} hint="e.g. Robotics Lead" className="sm:col-span-2">
-                    <Input
-                      id="pf-title"
-                      value={form.title}
-                      onChange={(e) => setField('title', e.target.value)}
-                      placeholder="e.g. Embedded Engineer"
-                      maxLength={50}
-                      autoComplete="organization-title"
-                    />
+                  <Field label="Role / title" htmlFor="pf-title" hint="Your role title is managed by your team admin." className="sm:col-span-2">
+                    <Input id="pf-title" value={user.title || 'Team Member'} disabled readOnly />
                   </Field>
                 </div>
 
@@ -531,6 +506,25 @@ export default function Profile() {
           </Card>
         </div>
       </div>
+
+      <Modal open={photoOpen} onClose={() => setPhotoOpen(false)} title="Profile picture" size="sm">
+        <div className="flex flex-col items-center gap-3">
+          {user.photoUrl || user.photo ? (
+            <img
+              src={user.photoUrl || user.photo}
+              alt={`${user.name} profile picture`}
+              className="max-h-[60dvh] w-auto max-w-full rounded-2xl object-contain shadow-card"
+            />
+          ) : (
+            <>
+              <Avatar name={user.name} size="xl" tone="blue" />
+              <p className="text-center text-sm text-slate-500">
+                No profile picture yet. Use Update photo to add one.
+              </p>
+            </>
+          )}
+        </div>
+      </Modal>
 
       <ConfirmDialog
         open={logoutOpen}

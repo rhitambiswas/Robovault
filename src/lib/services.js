@@ -11,6 +11,15 @@ import {
 } from './qr';
 import { uid } from './utils';
 import { DEMO_PASSWORD } from './seed';
+import {
+  ADMIN_MODULES,
+  ACCESS_LEVELS,
+  accessDeniedMessage,
+  canAccess,
+  canAnyAccess,
+  normalizePermissions,
+} from './permissions';
+import { deleteItemImage } from './itemImages';
 
 /** Collect all QR salts ever issued in memory to guarantee lifetime uniqueness. */
 function collectIssuedSalts(state) {
@@ -40,8 +49,10 @@ function addQrRegistryEntry(state, entry) {
 
 const nowIso = () => new Date().toISOString();
 
-function isAdmin(actor) {
-  return actor && actor.role === 'admin';
+// Permission helpers for delegated staff access.
+function noAccess(actor, modules, level) {
+  const target = Array.isArray(modules) ? modules[0] : modules;
+  return { ok: false, error: accessDeniedMessage(actor, target, level) };
 }
 
 function actorName(actor) {
@@ -120,12 +131,55 @@ function nextItemCode(state) {
   return `RV-${max + 1}`;
 }
 
+/** Next free team member ID, e.g. RV-053. Allocated by the system only. */
+function nextMemberId(state, excludeId = null) {
+  const codes = state.users
+    .filter((u) => u.id !== excludeId)
+    .map((u) => String(u.rollNo || '').trim())
+    .filter(Boolean);
+  let max = 99;
+  codes.forEach((code) => {
+    const m = /^RV-(\d+)$/i.exec(code);
+    if (m) max = Math.max(max, Number(m[1]));
+  });
+  const used = new Set(codes.map((c) => c.toLowerCase()));
+  let n = max + 1;
+  while (used.has(`rv-${n}`) || used.has(`rv-${String(n).padStart(3, '0')}`)) n += 1;
+  return `RV-${String(n).padStart(3, '0')}`;
+}
+
 export function createItem(input, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can add inventory.' };
+  if (!canAccess(actor, 'inventory', 'entry')) return noAccess(actor, 'inventory', 'entry');
   const name = String(input.name || '').trim();
   const category = String(input.category || '').trim();
   if (name.length < 2) return { ok: false, error: 'Item name is required.' };
   if (!category) return { ok: false, error: 'Please choose or enter a category.' };
+
+  // Part number / item code: optional override; auto-generated when left blank.
+  const stateNow = getState();
+  const requestedCode = String(input.itemCode || '').trim();
+  if (requestedCode) {
+    if (requestedCode.length > 40) return { ok: false, error: 'Keep the part number under 40 characters.' };
+    if (requestedCode.includes('|')) return { ok: false, error: 'The part number cannot contain the | character.' };
+    if (stateNow.inventory.some((i) => String(i.itemCode || '').toLowerCase() === requestedCode.toLowerCase())) {
+      return { ok: false, error: `An item with part number ${requestedCode} already exists.` };
+    }
+  }
+
+  // Product weight is mandatory for every new inventory item.
+  const rawWeight = input.weight;
+  const weightValue = Number(rawWeight);
+  if (
+    rawWeight === '' ||
+    rawWeight === null ||
+    rawWeight === undefined ||
+    !Number.isFinite(weightValue) ||
+    weightValue <= 0
+  ) {
+    return { ok: false, error: 'Product weight is required and must be more than 0.' };
+  }
+  const weightUnit = input.weightUnit === 'kg' ? 'kg' : 'g';
+
   const trackingType = input.trackingType === 'individual' ? 'individual' : 'bulk';
   const total = trackingType === 'individual' ? 1 : Math.max(1, Math.floor(Number(input.quantityTotal) || 0));
   if (trackingType === 'bulk' && (!Number.isFinite(Number(input.quantityTotal)) || Number(input.quantityTotal) < 1)) {
@@ -136,7 +190,7 @@ export function createItem(input, actor) {
   mutate((s) => {
     const usedSalts = collectIssuedSalts(s);
     const qrSalt = generateUniqueSalt('salt', usedSalts);
-    const itemCode = nextItemCode(s);
+    const itemCode = requestedCode || nextItemCode(s);
     created = {
       id: uid('itm'),
       itemCode,
@@ -150,6 +204,10 @@ export function createItem(input, actor) {
       condition: input.condition || 'new',
       unit: String(input.unit || '').trim() || (trackingType === 'individual' ? 'unit' : 'pcs'),
       description: String(input.description || '').trim(),
+      weight: weightValue,
+      weightUnit,
+      imageUrl: String(input.imageUrl || '').trim(),
+      imagePath: String(input.imagePath || '').trim(),
       qrSalt,
       archived: false,
       createdAt: nowIso(),
@@ -186,8 +244,94 @@ export function createItem(input, actor) {
   return { ok: true, item: created };
 }
 
+/**
+ * Damage / remove one unit of stock from inventory.
+ *  - Bulk items: quantity goes down by 1. The item is removed when the last unit goes.
+ *  - Individual assets: the item is removed from inventory (its QR is revoked).
+ * A reason is required and written to the activity log.
+ */
+export function damageRemoveItem(itemId, reason, actor) {
+  if (!canAccess(actor, 'inventory', 'full')) return noAccess(actor, 'inventory', 'full');
+  const state = getState();
+  const item = state.inventory.find((i) => i.id === itemId);
+  if (!item) return { ok: false, error: 'Item not found.' };
+  const cleanReason = String(reason || '').trim();
+  if (cleanReason.length < 3) {
+    return { ok: false, error: 'Enter a reason for the damage or removal (at least 3 characters).' };
+  }
+  if (cleanReason.length > 300) return { ok: false, error: 'Keep the reason under 300 characters.' };
+  const timestamp = nowIso();
+  const actorLabel = actorName(actor);
+  const isBulk = item.trackingType === 'bulk';
+  const total = Math.max(0, Number(item.quantityTotal) || 0);
+  const available = Math.max(0, Number(item.quantityAvailable) || 0);
+  const unitLabel = item.unit || 'unit';
+
+  if (isBulk && total > 1) {
+    if (available < 1) {
+      return {
+        ok: false,
+        error: `No free units of ${item.name} are left. ${total - available} ${unitLabel} are allocated — process those returns first.`,
+      };
+    }
+    const nextTotal = total - 1;
+    const nextAvailable = Math.max(0, available - 1);
+    const patch = { quantityTotal: nextTotal, quantityAvailable: nextAvailable, updatedAt: timestamp };
+    fsUpdate('inventory', itemId, patch);
+    mutate((s) => ({
+      ...s,
+      inventory: s.inventory.map((it) => (it.id === itemId ? { ...it, ...patch } : it)),
+      logs: addLog(s, {
+        type: 'inventory',
+        action: 'Damage / remove',
+        detail: `1 ${unitLabel} of ${item.name} (${item.itemCode}) was removed from stock. Quantity ${total} → ${nextTotal}. Reason: ${cleanReason}`,
+        actorName: actorLabel,
+      }),
+    }));
+    return { ok: true, mode: 'reduced', item: { ...item, ...patch }, remaining: nextTotal };
+  }
+
+  // Last unit of a bulk item, or an individual asset: remove the item itself.
+  const active = activeAllocationsFor(state.allocations, { itemId });
+  if (active.length > 0) {
+    const units = active.reduce((sum, a) => sum + a.quantity, 0);
+    return {
+      ok: false,
+      error: `${units} ${unitLabel} of ${item.name} are still allocated. Process those returns before removing it.`,
+    };
+  }
+  const tombstone = {
+    id: uid('del'),
+    itemId: item.id,
+    itemCode: item.itemCode || '',
+    itemName: item.name,
+    category: item.category || '',
+    qrSalt: item.qrSalt || '',
+    signature: signItem(item),
+    sealId: sealId(item),
+    deletedAt: timestamp,
+    deletedBy: actorLabel,
+    deleteReason: cleanReason,
+  };
+  fsSet('deletedItems', tombstone.id, tombstone);
+  fsDelete('inventory', itemId);
+  if (item.imagePath) deleteItemImage(item.imagePath);
+  mutate((s) => ({
+    ...s,
+    inventory: s.inventory.filter((it) => it.id !== itemId),
+    deletedItems: [tombstone, ...(s.deletedItems || [])],
+    logs: addLog(s, {
+      type: 'inventory',
+      action: 'Damage / remove',
+      detail: `${item.name} (${item.itemCode}) was removed from inventory. Reason: ${cleanReason}`,
+      actorName: actorLabel,
+    }),
+  }));
+  return { ok: true, mode: 'removed', item, tombstone };
+}
+
 export function updateItem(itemId, input, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can edit inventory.' };
+  if (!canAccess(actor, 'inventory', 'full')) return noAccess(actor, 'inventory', 'full');
   const state = getState();
   const item = state.inventory.find((i) => i.id === itemId);
   if (!item) return { ok: false, error: 'Item not found.' };
@@ -208,6 +352,16 @@ export function updateItem(itemId, input, actor) {
   }
   const minStock = Math.max(0, Math.floor(Number(input.minStock ?? item.minStock) || 0));
 
+  // Weight is optional when editing legacy items, but must be valid when provided.
+  let weight = item.weight;
+  let weightUnit = item.weightUnit === 'kg' ? 'kg' : 'g';
+  if (input.weight !== undefined && input.weight !== null && String(input.weight).trim() !== '') {
+    const w = Number(input.weight);
+    if (!Number.isFinite(w) || w <= 0) return { ok: false, error: 'Product weight must be more than 0.' };
+    weight = w;
+  }
+  if (input.weightUnit !== undefined) weightUnit = input.weightUnit === 'kg' ? 'kg' : 'g';
+
   mutate((s) => {
     const updatedItem = {
       ...item,
@@ -221,6 +375,10 @@ export function updateItem(itemId, input, actor) {
       condition: input.condition ?? item.condition,
       unit: String(input.unit ?? item.unit).trim() || (trackingType === 'individual' ? 'unit' : 'pcs'),
       description: String(input.description ?? item.description).trim(),
+      ...(weight !== undefined && weight !== null ? { weight } : {}),
+      weightUnit,
+      ...(input.imageUrl !== undefined ? { imageUrl: String(input.imageUrl || '').trim() } : {}),
+      ...(input.imagePath !== undefined ? { imagePath: String(input.imagePath || '').trim() } : {}),
       updatedAt: nowIso(),
     };
     fsSet('inventory', itemId, updatedItem);
@@ -244,7 +402,7 @@ export function updateItem(itemId, input, actor) {
 }
 
 export function archiveItem(itemId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can archive inventory.' };
+  if (!canAccess(actor, 'inventory', 'full')) return noAccess(actor, 'inventory', 'full');
   const state = getState();
   const item = state.inventory.find((i) => i.id === itemId);
   if (!item) return { ok: false, error: 'Item not found.' };
@@ -269,7 +427,7 @@ export function archiveItem(itemId, actor) {
 }
 
 export function restoreItem(itemId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can restore inventory.' };
+  if (!canAccess(actor, 'inventory', 'full')) return noAccess(actor, 'inventory', 'full');
   const item = getState().inventory.find((i) => i.id === itemId);
   if (!item) return { ok: false, error: 'Item not found.' };
   const timestamp = nowIso();
@@ -292,7 +450,7 @@ export function restoreItem(itemId, actor) {
  * verifying; the caller prints and sticks the newly generated label.
  */
 export function reissueItemQr(itemId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can reissue QR labels.' };
+  if (!canAccess(actor, 'inventory', 'full')) return noAccess(actor, 'inventory', 'full');
   const state = getState();
   const item = state.inventory.find((i) => i.id === itemId);
   if (!item) return { ok: false, error: 'Item not found.' };
@@ -329,7 +487,7 @@ export function reissueItemQr(itemId, actor) {
  * item snapshot so the audit trail is never broken by a deletion.
  */
 export function deleteItem(itemId, confirmation = {}, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can delete inventory.' };
+  if (!canAccess(actor, 'inventory', 'full')) return noAccess(actor, 'inventory', 'full');
   const state = getState();
   const item = state.inventory.find((i) => i.id === itemId);
   if (!item) return { ok: false, error: 'Item not found.' };
@@ -361,6 +519,7 @@ export function deleteItem(itemId, confirmation = {}, actor) {
   };
   fsSet('deletedItems', tombstone.id, tombstone);
   fsDelete('inventory', itemId);
+  if (item.imagePath) deleteItemImage(item.imagePath);
   mutate((s) => ({
     ...s,
     inventory: s.inventory.filter((it) => it.id !== itemId),
@@ -417,7 +576,7 @@ export function allocateItem(
   { itemId, participantId, recipientType, external, quantity, expectedReturnAt, notes },
   actor,
 ) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can allocate equipment.' };
+  if (!canAnyAccess(actor, ['scanner', 'allocations'], 'entry')) return noAccess(actor, ['scanner', 'allocations'], 'entry');
   const state = getState();
   const item = state.inventory.find((i) => i.id === itemId);
   if (!item || item.archived) return { ok: false, error: 'Item is not available for allocation.' };
@@ -530,7 +689,7 @@ export function allocateItem(
  * Process a physical return (full or partial) of an allocation.
  */
 export function processReturn({ allocationId, quantity, condition = 'good', note = '' }, actor, options = {}) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can process returns.' };
+  if (!canAnyAccess(actor, ['returns', 'scanner', 'allocations'], 'entry')) return noAccess(actor, ['returns', 'scanner', 'allocations'], 'entry');
   const state = getState();
   const allocation = state.allocations.find((a) => a.id === allocationId);
   if (!allocation) return { ok: false, error: 'Allocation not found.' };
@@ -689,7 +848,7 @@ export function createReturnRequest({ allocationId, quantity, reason, conditionN
 }
 
 export function reviewReturnRequest(requestId, decision, actor, extra = {}) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can review return requests.' };
+  if (!canAccess(actor, 'returns', 'entry')) return noAccess(actor, 'returns', 'entry');
   const state = getState();
   const req = state.returnRequests.find((r) => r.id === requestId);
   if (!req) return { ok: false, error: 'Request not found.' };
@@ -762,7 +921,7 @@ export function reviewReturnRequest(requestId, decision, actor, extra = {}) {
 
 // ----------------------------------------------------------- participants
 export function createParticipant(input, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can add participants.' };
+  if (!canAccess(actor, 'participants', 'entry')) return noAccess(actor, 'participants', 'entry');
   const name = String(input.name || '').trim();
   const email = String(input.email || '').trim().toLowerCase();
   if (name.length < 2) return { ok: false, error: 'Full name is required.' };
@@ -781,7 +940,7 @@ export function createParticipant(input, actor) {
     email,
     password: String(input.password || DEMO_PASSWORD),
     phone: String(input.phone || '').trim(),
-    rollNo: String(input.rollNo || '').trim() || `RV-${String(100 + state.users.length).padStart(3, '0')}`,
+    rollNo: nextMemberId(state),
     team: String(input.team || '').trim() || 'General',
     title: String(input.title || '').trim() || 'Team Member',
     event,
@@ -807,7 +966,7 @@ export function createParticipant(input, actor) {
 }
 
 export function updateParticipant(userId, patch, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can edit participants.' };
+  if (!canAccess(actor, 'participants', 'full')) return noAccess(actor, 'participants', 'full');
   const state = getState();
   const user = state.users.find((u) => u.id === userId && u.role === 'participant');
   if (!user) return { ok: false, error: 'Participant not found.' };
@@ -822,11 +981,12 @@ export function updateParticipant(userId, patch, actor) {
     return { ok: false, error: 'Another account already uses this email.' };
   }
   const eventChanged = event !== (user.event || '');
+  const rollNo = String(patch.rollNo ?? user.rollNo ?? '').trim() || nextMemberId(state, userId);
   const updatedPatch = {
     name,
     email,
     phone: String(patch.phone ?? user.phone).trim(),
-    rollNo: String(patch.rollNo ?? user.rollNo).trim(),
+    rollNo,
     team: String(patch.team ?? user.team).trim(),
     title: String(patch.title ?? user.title).trim(),
     event,
@@ -862,7 +1022,7 @@ const MAX_TERM_LENGTH = 200;
 
 /** Save or clear a participant's ID card photo (compressed data URL). */
 export function updateParticipantPhoto(userId, photo, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can update ID card photos.' };
+  if (!canAnyAccess(actor, ['id-cards', 'participants'], 'full')) return noAccess(actor, ['id-cards', 'participants'], 'full');
   const state = getState();
   const user = state.users.find((u) => u.id === userId && u.role === 'participant');
   if (!user) return { ok: false, error: 'Participant not found.' };
@@ -897,7 +1057,7 @@ export function updateParticipantPhoto(userId, photo, actor) {
  * stops verifying immediately and a fresh signed QR is generated.
  */
 export function reissueParticipantIdCard(userId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can reissue ID cards.' };
+  if (!canAccess(actor, 'id-cards', 'full')) return noAccess(actor, 'id-cards', 'full');
   const state = getState();
   const user = state.users.find((u) => u.id === userId && u.role === 'participant');
   if (!user) return { ok: false, error: 'Participant not found.' };
@@ -957,7 +1117,7 @@ export function reissueParticipantIdCard(userId, actor) {
  * Scanning the canceled card displays "ID card is canceled" along with the cancel date.
  */
 export function cancelParticipantIdCard(userId, actor, reason = 'Canceled by administrator') {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can cancel ID cards.' };
+  if (!canAccess(actor, 'id-cards', 'full')) return noAccess(actor, 'id-cards', 'full');
   const state = getState();
   const user = state.users.find((u) => u.id === userId && u.role === 'participant');
   if (!user) return { ok: false, error: 'Participant not found.' };
@@ -1001,7 +1161,7 @@ export function cancelParticipantIdCard(userId, actor, reason = 'Canceled by adm
 
 /** Save the team logo and/or back-of-card terms used by ID card printing. */
 export function updateIdCardDesign(patch = {}, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can change the ID card design.' };
+  if (!canAnyAccess(actor, ['id-cards', 'settings'], 'full')) return noAccess(actor, ['id-cards', 'settings'], 'full');
   const state = getState();
   const next = {};
   if (patch.teamLogo !== undefined) {
@@ -1047,14 +1207,17 @@ export function updateIdCardDesign(patch = {}, actor) {
 }
 
 export function approveParticipant(userId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can approve participants.' };
+  if (!canAccess(actor, 'participants', 'entry')) return noAccess(actor, 'participants', 'entry');
   const state = getState();
   const user = state.users.find((u) => u.id === userId && u.role === 'participant');
   if (!user) return { ok: false, error: 'Participant not found.' };
   const timestamp = nowIso();
+  const assignedId = String(user.rollNo || '').trim() ? '' : nextMemberId(state);
+  const memberId = assignedId || user.rollNo;
   const patch = {
     active: true,
     approvalStatus: 'approved',
+    ...(assignedId ? { rollNo: assignedId } : {}),
     approvedAt: timestamp,
     approvedBy: actorName(actor),
     rejectionReason: '',
@@ -1067,14 +1230,14 @@ export function approveParticipant(userId, actor) {
     notifications: addNotification(s, {
       audience: userId,
       title: 'Account approved',
-      body: `Welcome to RoboVault! Your account was approved by ${actorName(actor)}.`,
+      body: `Welcome to RoboVault! Your account was approved by ${actorName(actor)}. Your member ID is ${memberId}.`,
       type: 'success',
       link: '/app',
     }),
     logs: addLog(s, {
       type: 'participant',
       action: 'Account approved',
-      detail: `${user.name} (${user.email}) was approved and activated by ${actorName(actor)}.`,
+      detail: `${user.name} (${user.email}) was approved and activated by ${actorName(actor)}${assignedId ? ` · member ID ${assignedId} allotted` : ''}.`,
       actorName: actorName(actor),
     }),
   }));
@@ -1082,7 +1245,7 @@ export function approveParticipant(userId, actor) {
 }
 
 export function rejectParticipant(userId, reason, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can decline participants.' };
+  if (!canAccess(actor, 'participants', 'entry')) return noAccess(actor, 'participants', 'entry');
   const state = getState();
   const user = state.users.find((u) => u.id === userId && u.role === 'participant');
   if (!user) return { ok: false, error: 'Participant not found.' };
@@ -1111,7 +1274,7 @@ export function rejectParticipant(userId, reason, actor) {
 }
 
 export function setParticipantActive(userId, active, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can change account status.' };
+  if (!canAccess(actor, 'participants', 'full')) return noAccess(actor, 'participants', 'full');
   const state = getState();
   const user = state.users.find((u) => u.id === userId && u.role === 'participant');
   if (!user) return { ok: false, error: 'Participant not found.' };
@@ -1140,18 +1303,74 @@ export function setParticipantActive(userId, active, actor) {
   return { ok: true };
 }
 
+/**
+ * Main admin gives or removes delegated admin access for a participant.
+ * permissions is a clean map like { finance: 'view', scanner: 'entry' }.
+ * An empty map removes all admin access.
+ */
+export function setParticipantPermissions(userId, permissions, actor) {
+  if (!actor || actor.role !== 'admin') {
+    return { ok: false, error: 'Only the main administrator can change staff access.' };
+  }
+  const state = getState();
+  const target = state.users.find((u) => u.id === userId && u.role === 'participant');
+  if (!target) return { ok: false, error: 'Participant not found.' };
+  const clean = normalizePermissions(permissions);
+  const previous = normalizePermissions(target.permissions);
+  const nextKeys = Object.keys(clean);
+  const prevKeys = Object.keys(previous);
+  const same =
+    nextKeys.length === prevKeys.length && nextKeys.every((key) => clean[key] === previous[key]);
+  if (same) return { ok: true, unchanged: true, permissions: clean };
+
+  const timestamp = nowIso();
+  const patch = {
+    permissions: clean,
+    permissionsUpdatedAt: timestamp,
+    permissionsUpdatedBy: actorName(actor),
+    updatedAt: timestamp,
+  };
+  fsUpdate('users', userId, patch);
+
+  const modLabel = (key) => ADMIN_MODULES.find((m) => m.key === key)?.label || key;
+  const lvlLabel = (level) => ACCESS_LEVELS.find((l) => l.key === level)?.label || level;
+  const summary = nextKeys.length
+    ? nextKeys.map((key) => `${modLabel(key)} (${lvlLabel(clean[key])})`).join(', ')
+    : 'All admin access removed';
+
+  mutate((s) => ({
+    ...s,
+    users: s.users.map((u) => (u.id === userId ? { ...u, ...patch } : u)),
+    logs: addLog(s, {
+      type: 'participant',
+      action: nextKeys.length ? 'Admin access updated' : 'Admin access removed',
+      detail: `${target.name}'s admin access was changed by ${actorName(actor)}: ${summary}.`,
+      actorName: actorName(actor),
+    }),
+    notifications: addNotification(s, {
+      audience: userId,
+      title: nextKeys.length ? 'Admin access updated' : 'Admin access removed',
+      body: nextKeys.length
+        ? `${actorName(actor)} gave you access to: ${summary}. These sections now appear in your workspace.`
+        : `${actorName(actor)} removed your admin access. Those sections no longer appear in your workspace.`,
+      type: nextKeys.length ? 'info' : 'warning',
+      link: '/app',
+    }),
+  }));
+  return { ok: true, permissions: clean };
+}
+
 export function updateOwnProfile(userId, patch) {
   const state = getState();
   const user = state.users.find((u) => u.id === userId);
   if (!user) return { ok: false, error: 'Account not found.' };
   const name = String(patch.name ?? user.name).trim();
   if (name.length < 2) return { ok: false, error: 'Full name is required.' };
+  // Participants can change only their name and phone.
+  // Role title, roll number, team, role and permissions are managed by the admin.
   const updatedPatch = {
     name,
     phone: String(patch.phone ?? user.phone).trim(),
-    rollNo: String(patch.rollNo ?? user.rollNo ?? '').trim(),
-    team: String(patch.team ?? user.team ?? '').trim(),
-    title: String(patch.title ?? user.title ?? '').trim(),
     updatedAt: nowIso(),
   };
   fsUpdate('users', userId, updatedPatch);
@@ -1170,9 +1389,38 @@ export function updateOwnProfile(userId, patch) {
   return { ok: true };
 }
 
+// Save or clear the signed-in user's profile picture (stored in Supabase).
+// Waits for the Firestore write so the app never shows a photo that was not saved.
+export async function updateOwnPhoto(userId, { photoUrl = '', photoPath = '' } = {}) {
+  const state = getState();
+  const user = state.users.find((u) => u.id === userId);
+  if (!user) return { ok: false, error: 'Account not found.' };
+  const url = String(photoUrl || '').trim();
+  const path = String(photoPath || '').trim();
+  if (url && !/^https?:\/\//i.test(url)) {
+    return { ok: false, error: 'That photo link is not valid.' };
+  }
+  const patch = { photoUrl: url, photoPath: url ? path : '', updatedAt: nowIso() };
+  const saved = await fsUpdate('users', userId, patch);
+  if (saved === false) {
+    return { ok: false, error: 'Firestore refused to save your profile picture. Publish the latest firestore.rules in Firebase Console, then try again.' };
+  }
+  mutate((s) => ({
+    ...s,
+    users: s.users.map((u) => (u.id === userId ? { ...u, ...patch } : u)),
+    logs: addLog(s, {
+      type: 'auth',
+      action: url ? 'Profile photo updated' : 'Profile photo removed',
+      detail: url ? `${user.name} updated their profile picture.` : `${user.name} removed their profile picture.`,
+      actorName: user.name,
+    }),
+  }));
+  return { ok: true };
+}
+
 // ---------------------------------------------------------------- finance
 export function addPrizeMoney(input, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can record prize money.' };
+  if (!canAccess(actor, 'finance', 'entry')) return noAccess(actor, 'finance', 'entry');
   const source = String(input.source || '').trim();
   const amount = Number(input.amount);
   if (source.length < 2) return { ok: false, error: 'Source / competition name is required.' };
@@ -1202,7 +1450,7 @@ export function addPrizeMoney(input, actor) {
 }
 
 export function recordPurchase(input, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can record purchases.' };
+  if (!canAnyAccess(actor, ['purchases', 'finance'], 'entry')) return noAccess(actor, ['purchases', 'finance'], 'entry');
   const title = String(input.title || '').trim();
   const vendor = String(input.vendor || '').trim();
   const amount = Number(input.amount);
@@ -1279,7 +1527,7 @@ export function markAllNotificationsRead(user) {
 
 // ------------------------------------------------------------- carry lists
 export function createCarryList(input, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can create carry lists.' };
+  if (!canAccess(actor, 'carry', 'entry')) return noAccess(actor, 'carry', 'entry');
   const event = String(input.event || '').trim();
   const collegeName = String(input.collegeName || '').trim();
   const collegeLocation = String(input.collegeLocation || '').trim();
@@ -1341,7 +1589,7 @@ export function createCarryList(input, actor) {
 }
 
 export function updateCarryList(listId, patch, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can edit carry lists.' };
+  if (!canAccess(actor, 'carry', 'entry')) return noAccess(actor, 'carry', 'entry');
   const state = getState();
   const existing = (state.carryLists || []).find((l) => l.id === listId);
   if (!existing) return { ok: false, error: 'Carry list not found.' };
@@ -1385,7 +1633,7 @@ export function updateCarryList(listId, patch, actor) {
 }
 
 export function deleteCarryList(listId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can delete carry lists.' };
+  if (!canAccess(actor, 'carry', 'full')) return noAccess(actor, 'carry', 'full');
   const state = getState();
   const existing = (state.carryLists || []).find((l) => l.id === listId);
   if (!existing) return { ok: false, error: 'Carry list not found.' };
@@ -1404,7 +1652,7 @@ export function deleteCarryList(listId, actor) {
 }
 
 export function addCarryItem(listId, { itemId, quantity = 1 }, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can modify carry lists.' };
+  if (!canAccess(actor, 'carry', 'entry')) return noAccess(actor, 'carry', 'entry');
   const state = getState();
   const list = (state.carryLists || []).find((l) => l.id === listId);
   if (!list) return { ok: false, error: 'Carry list not found.' };
@@ -1446,7 +1694,7 @@ export function addCarryItem(listId, { itemId, quantity = 1 }, actor) {
 }
 
 export function updateCarryItemQty(listId, itemId, quantity, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can modify carry lists.' };
+  if (!canAccess(actor, 'carry', 'entry')) return noAccess(actor, 'carry', 'entry');
   const state = getState();
   const list = (state.carryLists || []).find((l) => l.id === listId);
   if (!list) return { ok: false, error: 'Carry list not found.' };
@@ -1466,7 +1714,7 @@ export function updateCarryItemQty(listId, itemId, quantity, actor) {
 }
 
 export function removeCarryItem(listId, itemId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can modify carry lists.' };
+  if (!canAccess(actor, 'carry', 'entry')) return noAccess(actor, 'carry', 'entry');
   const state = getState();
   const list = (state.carryLists || []).find((l) => l.id === listId);
   if (!list) return { ok: false, error: 'Carry list not found.' };
@@ -1485,7 +1733,7 @@ export function removeCarryItem(listId, itemId, actor) {
  * Handles unit-wise v3 QR stickers without double counting the same unit.
  */
 export function packCarryItem(listId, itemId, { quantity = 1, unitCode = null, setExact = false } = {}, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can update packing status.' };
+  if (!canAnyAccess(actor, ['carry', 'bags'], 'entry')) return noAccess(actor, ['carry', 'bags'], 'entry');
   const state = getState();
   const list = (state.carryLists || []).find((l) => l.id === listId);
   if (!list) return { ok: false, error: 'Carry list not found.' };
@@ -1535,8 +1783,35 @@ export function packCarryItem(listId, itemId, { quantity = 1, unitCode = null, s
   return { ok: true, entry: nextEntry, list: updated, allPacked };
 }
 
+/**
+ * When an item is scanned into a bag, mark the same item as packed on every
+ * open carry list that still needs it. This keeps "Things to Carry" progress
+ * in step with real bag packing.
+ */
+export function packItemInCarryLists(itemId, { unitCode = null, quantity = 1 } = {}, actor) {
+  const state = getState();
+  const lists = (state.carryLists || []).filter(
+    (l) => l.status !== 'dispatched' && (l.items || []).some((e) => e.itemId === itemId),
+  );
+  const updated = [];
+  lists.forEach((l) => {
+    const entry = (l.items || []).find((e) => e.itemId === itemId);
+    if (!entry || (Number(entry.packedQty) || 0) >= entry.quantity) return;
+    const res = packCarryItem(l.id, itemId, { quantity, unitCode }, actor);
+    if (res.ok && !res.duplicateUnit && !res.alreadyPacked) {
+      updated.push({
+        listId: l.id,
+        title: l.title,
+        entry: res.entry,
+        allPacked: Boolean(res.allPacked),
+      });
+    }
+  });
+  return updated;
+}
+
 export function unpackCarryItem(listId, itemId, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can update packing status.' };
+  if (!canAnyAccess(actor, ['carry', 'bags'], 'entry')) return noAccess(actor, ['carry', 'bags'], 'entry');
   const state = getState();
   const list = (state.carryLists || []).find((l) => l.id === listId);
   if (!list) return { ok: false, error: 'Carry list not found.' };
@@ -1565,7 +1840,7 @@ export function unpackCarryItem(listId, itemId, actor) {
 
 // ---------------------------------------------------------------- settings
 export function updateSettings(patch, actor) {
-  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can change settings.' };
+  if (!canAccess(actor, 'settings', 'full')) return noAccess(actor, 'settings', 'full');
   const nextSettings = { ...getState().settings, ...patch };
   fsSetSettings(nextSettings);
   mutate((s) => ({

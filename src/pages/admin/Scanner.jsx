@@ -40,6 +40,7 @@ import {
 import AllocationLookup from '../../components/inventory/AllocationLookup';
 import CameraErrorCard from '../../components/inventory/CameraErrorCard';
 import { useQrScanner } from '../../hooks/useQrScanner';
+import { playScanSound, unlockAudio, vibratePattern } from '../../components/bags/BagScanFeedback';
 import { getState, useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -68,9 +69,17 @@ import {
 
 const RETURN_CONDITIONS = ['new', 'good', 'fair', 'needs_repair'];
 
+// Success patterns: 60/40/60 (member verified), 90 (allocated), 70 (item found).
+// Everything else is an error pattern.
+function isSuccessPattern(pattern) {
+  if (pattern === 70 || pattern === 90 || pattern === 50) return true;
+  return Array.isArray(pattern) && pattern[0] === 60;
+}
+
 function vibrate(pattern) {
   try {
-    navigator.vibrate?.(pattern);
+    playScanSound(isSuccessPattern(pattern) ? 'success' : 'error');
+    vibratePattern(isSuccessPattern(pattern) ? 'success' : 'error');
   } catch {
     /* haptics unavailable */
   }

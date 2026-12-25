@@ -94,10 +94,11 @@ function termLinesOf(raw) {
 }
 
 function MemberThumb({ member }) {
-  if (member.photo) {
+  const src = member.photo || member.photoUrl;
+  if (src) {
     return (
       <img
-        src={member.photo}
+        src={src}
         alt=""
         className="h-10 w-10 shrink-0 rounded-full object-cover ring-1 ring-slate-200"
       />
@@ -119,6 +120,8 @@ function MemberCardModal({ member, user, toast, onClose }) {
   const photo = /^data:image\/(?:jpeg|png|webp);base64,/i.test(String(member.photo || ''))
     ? member.photo
     : '';
+  const avatar = /^https:\/\//i.test(String(member.photoUrl || '')) ? member.photoUrl : '';
+  const shownPhoto = photo || avatar;
   const backupKey = memberBackupKey(member);
   const seal = memberSealId(member);
   const monogram = initials(member.name) || 'RV';
@@ -201,8 +204,8 @@ function MemberCardModal({ member, user, toast, onClose }) {
       <div className="space-y-4">
         <div className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 min-[430px]:flex-row">
           <div className="mx-auto flex h-36 w-28 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-soft min-[430px]:mx-0">
-            {photo ? (
-              <img src={photo} alt={`${member.name} ID photo`} className="h-full w-full object-cover" />
+            {shownPhoto ? (
+              <img src={shownPhoto} alt={`${member.name} ID photo`} className="h-full w-full object-cover" />
             ) : (
               <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-blue-50 via-blue-100 to-teal-50 px-2 text-center">
                 <span className="font-display text-3xl font-extrabold leading-none text-blue-700">{monogram}</span>
@@ -215,9 +218,12 @@ function MemberCardModal({ member, user, toast, onClose }) {
           <div className="min-w-0 flex-1">
             <p className="text-[13px] font-semibold text-navy-900">Member photo</p>
             <p className="mt-1 text-[12px] leading-relaxed text-slate-500">
-              JPG, PNG or WebP up to 8 MB. Photos are resized automatically and cropped to fit the card. Without a
-              photo, the card prints the member’s initials ({monogram}).
+              The card uses the member’s profile picture in the square photo box. Upload a photo here only if you want
+              a different picture on the card. Without any photo, the card prints the member’s initials ({monogram}).
             </p>
+            {!photo && avatar && (
+              <p className="mt-1.5 text-[11.5px] font-medium text-teal-700">Using the profile picture from this member’s account.</p>
+            )}
             <div className="mt-3 flex flex-wrap gap-2">
               <Button
                 variant="secondary"

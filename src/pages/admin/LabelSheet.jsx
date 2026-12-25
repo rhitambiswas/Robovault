@@ -63,7 +63,7 @@ const SECURITY_POINTS = [
   },
 ];
 
-export default function LabelSheet() {
+export default function LabelSheet({ embedded = false, initialItemIds = null, fromAdded: fromAddedProp = false, onAddItem } = {}) {
   const state = useStore();
   const toast = useToast();
   const [searchParams] = useSearchParams();
@@ -76,9 +76,11 @@ export default function LabelSheet() {
     [state.inventory],
   );
 
-  const rawItems = searchParams.get('items');
-  const fromAdded = searchParams.get('source') === 'added';
-  const unitsMode = searchParams.get('units');
+  const rawItems = embedded
+    ? (Array.isArray(initialItemIds) ? initialItemIds.join(',') : initialItemIds)
+    : searchParams.get('items');
+  const fromAdded = embedded ? fromAddedProp : searchParams.get('source') === 'added';
+  const unitsMode = embedded ? null : searchParams.get('units');
 
   const requestedIds = useMemo(() => {
     if (rawItems === null) return null;
@@ -252,15 +254,17 @@ export default function LabelSheet() {
   return (
     <div className="space-y-5">
       <StickerStyles />
-      <PageHeader
-        title="QR label sheet"
-        subtitle="Print secure 30 mm QR stickers for every component. Choose one product label or a unique quantity-wise label for every unit of bulk stock — all placed together on an A4 sheet layout."
-        actions={
-          <Link to="/admin/inventory" className={buttonClasses({ variant: 'secondary', size: 'md' })}>
-            <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Inventory
-          </Link>
-        }
-      />
+      {!embedded && (
+        <PageHeader
+          title="QR label sheet"
+          subtitle="Print secure 30 mm QR stickers for every component. Choose one product label or a unique quantity-wise label for every unit of bulk stock — all placed together on an A4 sheet layout."
+          actions={
+            <Link to="/admin/inventory" className={buttonClasses({ variant: 'secondary', size: 'md' })}>
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Inventory
+            </Link>
+          }
+        />
+      )}
 
       {fromAdded && (
         <div className="flex items-start gap-3 rounded-2xl border border-teal-200/80 bg-teal-50/70 px-4 py-3.5 text-[13px] leading-relaxed text-teal-900">
@@ -339,12 +343,18 @@ export default function LabelSheet() {
                   title="No active items"
                   description="Add inventory items first, then come back to print their secure labels."
                   action={
-                    <Link
-                      to="/admin/add-item"
-                      className={buttonClasses({ variant: 'primary', size: 'md' })}
-                    >
-                      Add item
-                    </Link>
+                    embedded ? (
+                      <Button variant="primary" size="md" onClick={() => onAddItem?.()}>
+                        Add item
+                      </Button>
+                    ) : (
+                      <Link
+                        to="/admin/add-item"
+                        className={buttonClasses({ variant: 'primary', size: 'md' })}
+                      >
+                        Add item
+                      </Link>
+                    )
                   }
                   className="py-8"
                 />

@@ -149,7 +149,8 @@ function QrThumb({ payload, alt, size = 76 }) {
 
 /* ------------------------------------------- Full Color-Coded PDF Exporter */
 
-async function printEventManifestPdf({ eventName, teamName, rows, carryLists, toast }) {
+async function printEventManifestPdf({ eventName, teamName, rows, carryLists, toast, events = null }) {
+  const showEventCol = Array.isArray(events) && events.length > 0;
   const itemQrCache = new Map();
   const getItemQr = async (item) => {
     if (!item) return '';
@@ -267,6 +268,11 @@ async function printEventManifestPdf({ eventName, teamName, rows, carryLists, to
   );
   const pendingCarryTypes = Math.max(0, totalCarryTypes - packedCarryTypes);
   const generated = formatDateTime(new Date().toISOString());
+  const eventLine = showEventCol
+    ? `Events: <b>${events.map((e) => escapeHtml(e)).join(' · ')}</b>`
+    : primaryVenue
+      ? `🏫 College: <b>${escapeHtml(primaryVenue.collegeName)}</b> · 📍 Location: <b>${escapeHtml(primaryVenue.collegeLocation)}</b>${primaryVenue.eventDate ? ` · 📅 Date: <b>${escapeHtml(formatDate(primaryVenue.eventDate))}</b>` : ''}`
+      : 'Venue: Link a carry list in Things to Carry to display college & location.';
 
   // Quick Index rows
   const directoryRows = renderedParticipants
@@ -282,6 +288,7 @@ async function printEventManifestPdf({ eventName, teamName, rows, carryLists, to
           <b style="color:#0B1B3A">${escapeHtml(p.name)}</b>
           <span class="muted" style="margin-left:4px">${escapeHtml(p.rollNo || '')}</span>
         </td>
+        ${showEventCol ? `<td><span class="chip" style="background:#EEF2FF;color:#3730A3;border-color:#C7D2FE">${escapeHtml(row.eventName || '—')}</span></td>` : ''}
         <td>
           <span class="chip" style="background:${tc.pillBg};color:${tc.pillFg};border-color:${tc.border}">${escapeHtml(p.team || 'General')}</span>
         </td>
@@ -317,6 +324,7 @@ async function printEventManifestPdf({ eventName, teamName, rows, carryLists, to
           </div>
           <div class="member-meta">
             <div class="meta-top">
+              ${row.eventName ? `<span class="chip" style="background:#EEF2FF;color:#3730A3;border-color:#C7D2FE">🎯 ${escapeHtml(row.eventName)}</span>` : ''}
               <span class="chip" style="background:${tc.accent};color:#FFFFFF;border-color:${tc.accent}">#${idx + 1} · ${escapeHtml(p.team || 'General')}</span>
               ${p.rollNo ? `<span class="chip" style="background:#FFFFFF;color:#0B1B3A;border-color:#CBD5E1">ID: ${escapeHtml(p.rollNo)}</span>` : ''}
               ${ov > 0 ? `<span class="chip" style="background:#FFE4E6;color:#BE123C;border-color:#FDA4AF">⚠ ${ov} Overdue</span>` : ''}
@@ -765,9 +773,7 @@ async function printEventManifestPdf({ eventName, teamName, rows, carryLists, to
     <div>
       <div class="doc-kicker">${escapeHtml(teamName || 'RoboVault Robotics Lab')} · Complete Color-Coded Event Manifest</div>
       <h1>${escapeHtml(eventName)}</h1>
-      <p class="doc-sub">
-        ${primaryVenue ? `🏫 College: <b>${escapeHtml(primaryVenue.collegeName)}</b> · 📍 Location: <b>${escapeHtml(primaryVenue.collegeLocation)}</b>${primaryVenue.eventDate ? ` · 📅 Date: <b>${escapeHtml(formatDate(primaryVenue.eventDate))}</b>` : ''}` : 'Venue: Link a carry list in Things to Carry to display college & location.'}
-      </p>
+      <p class="doc-sub">${eventLine}</p>
       <p class="doc-stamp">Generated ${escapeHtml(generated)} · Every QR code in this manifest is signed &amp; lifetime unique.</p>
     </div>
     <div class="doc-stats">
@@ -803,6 +809,7 @@ async function printEventManifestPdf({ eventName, teamName, rows, carryLists, to
               <tr>
                 <th style="width:28px;text-align:center">#</th>
                 <th>Member Name &amp; ID</th>
+                ${showEventCol ? '<th>Event</th>' : ''}
                 <th>Sub-team</th>
                 <th>Contact</th>
                 <th style="width:52px;text-align:center">Parts</th>
@@ -907,6 +914,7 @@ export default function EventRoster() {
   const [sortBy, setSortBy] = useState('team'); // team | name | roll | items
   const [search, setSearch] = useState('');
   const [printing, setPrinting] = useState(false);
+  const [printingAll, setPrintingAll] = useState(false);
 
   const eventCounts = useMemo(() => {
     const map = {};
@@ -992,16 +1000,75 @@ export default function EventRoster() {
     }
   };
 
+  const handlePrintAll = async () => {
+    setPrintingAll(true);
+    try {
+      const events = allEvents.length ? allEvents : EVENT_NAMES;
+      const rows = [];
+      const carryLists = [];
+      events.forEach((ev) => {
+        const needle = ev.toLowerCase();
+        const evRows = state.users
+          .filter((u) => u.role === 'participant' && String(u.event || '').trim().toLowerCase() === needle)
+          .map((p) => {
+            const allocations = state.allocations
+              .filter((a) => a.participantId === p.id && !a.returnedAt && a.quantity > 0)
+              .map((a) => ({
+                ...a,
+                status: allocationStatus(a, state.returnRequests),
+                item: state.inventory.find((i) => i.id === a.itemId) || null,
+              }))
+              .sort((a, b) => {
+                const c = String(a.item?.category || '').localeCompare(String(b.item?.category || ''));
+                return c !== 0 ? c : a.itemName.localeCompare(b.itemName);
+              });
+            return {
+              participant: p,
+              eventName: ev,
+              allocations,
+              unitsHeld: allocations.reduce((s, a) => s + a.quantity, 0),
+            };
+          })
+          .sort((a, b) => a.participant.name.localeCompare(b.participant.name));
+        rows.push(...evRows);
+        const lists = (state.carryLists || [])
+          .filter((l) => String(l.event || '').trim().toLowerCase() === needle)
+          .map((l) => ({
+            ...l,
+            items: (l.items || []).map((entry) => ({
+              ...entry,
+              invItem: state.inventory.find((i) => i.id === entry.itemId) || null,
+            })),
+          }));
+        carryLists.push(...lists);
+      });
+      await printEventManifestPdf({
+        eventName: `All Events Manifest (${events.length} events)`,
+        events,
+        teamName: state.settings.teamName,
+        rows,
+        carryLists,
+        toast,
+      });
+    } finally {
+      setPrintingAll(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
         title="Event Manifest & Roster"
-        subtitle="Systematically view participants by event, who carries which part, and export a full color-coded PDF with Member ID QR and Part QR codes."
+                subtitle="Systematically view participants by event, who carries which part, and export a full color-coded PDF with Member ID QR and Part QR codes. Export one event or every event in a single PDF."
         actions={
-          <Button size="md" loading={printing} onClick={handlePrint}>
-            <Printer className="h-4 w-4" aria-hidden="true" />
-            Export Color PDF
-          </Button>
+          <>
+            <Button size="md" variant="secondary" loading={printingAll} onClick={handlePrintAll}>
+              <Printer className="h-4 w-4" aria-hidden="true" /> Export All Events PDF
+            </Button>
+            <Button size="md" loading={printing} onClick={handlePrint}>
+              <Printer className="h-4 w-4" aria-hidden="true" /> Export Color PDF
+            </Button>
+          </>
         }
       />
 

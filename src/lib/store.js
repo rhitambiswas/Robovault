@@ -24,6 +24,9 @@ function loadInitial() {
           deletedItems: Array.isArray(parsed.deletedItems) ? parsed.deletedItems : [],
           canceledIdCards: Array.isArray(parsed.canceledIdCards) ? parsed.canceledIdCards : [],
           qrRegistry: Array.isArray(parsed.qrRegistry) ? parsed.qrRegistry : [],
+          bags: Array.isArray(parsed.bags) ? parsed.bags : [],
+          bagContents: Array.isArray(parsed.bagContents) ? parsed.bagContents : [],
+          bagAuditLogs: Array.isArray(parsed.bagAuditLogs) ? parsed.bagAuditLogs : [],
         };
       }
       // Non-destructive upgrade from v4: keep the workspace, add the new

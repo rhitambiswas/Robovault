@@ -12,10 +12,12 @@ import {
   MapPin,
   Package,
   PackageCheck,
+  ShieldCheck,
   Trophy,
   Undo2,
 } from 'lucide-react';
 import {
+  Avatar,
   Badge,
   Button,
   Card,
@@ -31,6 +33,7 @@ import { useAuth } from '../../context/AuthContext';
 import { allocationStatus, carryListStats, notificationsFor } from '../../lib/metrics';
 import { eventMeta, eventTone } from '../../lib/events';
 import { markNotificationRead } from '../../lib/services';
+import { levelMeta, modulesWithAccess } from '../../lib/permissions';
 import {
   STATUS_META,
   cn,
@@ -117,6 +120,11 @@ export default function ParticipantDashboard() {
   const firstName = user?.name?.split(' ')[0] || 'there';
   const today = new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' });
 
+  const staffModules = useMemo(
+    () => (user?.role === 'admin' ? [] : modulesWithAccess(user)),
+    [user],
+  );
+
   const openNotification = (n) => {
     if (!n.read) markNotificationRead(n.id);
     if (n.link) navigate(n.link);
@@ -136,6 +144,7 @@ export default function ParticipantDashboard() {
       <PageHeader
         title={`${greeting}, ${firstName}`}
         subtitle={`${today}${user?.team ? ` · ${user.team} sub-team` : ''}${user?.rollNo ? ` · ${user.rollNo}` : ''}`}
+        avatar={<Avatar name={user?.name} photo={user?.photoUrl || user?.photo} size="lg" tone="teal" className="ring-2 ring-white shadow-soft" />}
         actions={
           <>
             <Button variant="secondary" size="md" onClick={() => setRequestOpen(true)}>
@@ -147,6 +156,38 @@ export default function ParticipantDashboard() {
           </>
         }
       />
+
+      {/* Admin tools given by the main admin */}
+      {staffModules.length > 0 && (
+        <Card className="p-4 sm:p-5">
+          <div className="flex items-start gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+              <ShieldCheck className="h-[18px] w-[18px]" aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[10.5px] font-bold uppercase tracking-[0.16em] text-blue-700">Admin tools</p>
+              <h2 className="mt-0.5 font-display text-[16px] font-bold text-navy-900">Your staff access</h2>
+              <p className="mt-0.5 text-[12.5px] leading-relaxed text-slate-600">
+                The main admin gave you access to these sections. Only these sections appear in your workspace.
+              </p>
+            </div>
+          </div>
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {staffModules.map((mod) => (
+              <Link
+                key={mod.key}
+                to={mod.path}
+                className="flex min-h-[52px] items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-[13px] font-semibold text-navy-900 shadow-soft transition hover:border-blue-300 hover:bg-blue-50"
+              >
+                <span className="min-w-0 truncate">{mod.label}</span>
+                <Badge tone={mod.level === 'full' ? 'teal' : mod.level === 'entry' ? 'blue' : 'slate'} className="shrink-0">
+                  {levelMeta(mod.level)?.label || mod.level}
+                </Badge>
+              </Link>
+            ))}
+          </div>
+        </Card>
+      )}
 
       {/* Assigned event (shows event name, college name & location) */}
       {assignedEvent && (

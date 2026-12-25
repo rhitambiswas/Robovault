@@ -153,6 +153,21 @@ export function AuthProvider({ children }) {
     }
   }, [authUser, liveProfile, store.version]);
 
+  // When the main admin gives or removes delegated admin access, restart the
+  // live sync so the participant sees the new sections (and loses removed ones)
+  // without signing out.
+  const permissionsKey = liveProfile ? JSON.stringify(liveProfile.permissions || {}) : '';
+  const lastPermissionsKeyRef = useRef(null);
+  useEffect(() => {
+    if (!authUser || !liveProfile || store.version !== 'firestore') return;
+    if (lastPermissionsKeyRef.current === null || lastPermissionsKeyRef.current === permissionsKey) {
+      lastPermissionsKeyRef.current = permissionsKey;
+      return;
+    }
+    lastPermissionsKeyRef.current = permissionsKey;
+    startFirestoreSync(liveProfile);
+  }, [authUser, liveProfile, permissionsKey, store.version]);
+
   const login = useCallback(async (email, password) => {
     const cleanEmail = String(email || '').trim().toLowerCase();
     suppressAuthObserverRef.current = true;

@@ -43,6 +43,7 @@ import {
 } from '../../components/ui';
 import CameraErrorCard from '../../components/inventory/CameraErrorCard';
 import { useQrScanner } from '../../hooks/useQrScanner';
+import { playScanSound, unlockAudio, vibratePattern } from '../../components/bags/BagScanFeedback';
 import { getState, useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -67,11 +68,12 @@ const STATUS_BADGE = {
   dispatched: { tone: 'blue', label: 'Dispatched' },
 };
 
-function vibrate(pattern) {
+function vibrate(pattern, type = 'error') {
   try {
-    navigator.vibrate?.(pattern);
+    playScanSound(type);
+    vibratePattern(type);
   } catch {
-    /* ignore */
+    /* feedback unavailable */
   }
 }
 
@@ -246,7 +248,7 @@ function PackingScanner({ list, user, onClose }) {
     (item, unitCode = null) => {
       const res = packCarryItem(list.id, item.id, { quantity: 1, unitCode }, user);
       if (res.notInList) {
-        vibrate([30, 50, 30]);
+        vibrate([30, 50, 30], 'error');
         setScanResult({
           tone: 'red',
           title: 'Not on this carry list',
@@ -258,7 +260,7 @@ function PackingScanner({ list, user, onClose }) {
         return;
       }
       if (res.duplicateUnit) {
-        vibrate([25, 30, 25]);
+        vibrate([25, 30, 25], 'duplicate');
         setScanResult({
           tone: 'amber',
           title: 'Unit already packed',
@@ -269,7 +271,7 @@ function PackingScanner({ list, user, onClose }) {
         return;
       }
       if (res.alreadyPacked) {
-        vibrate([25, 30, 25]);
+        vibrate([25, 30, 25], 'duplicate');
         setScanResult({
           tone: 'amber',
           title: 'Already fully packed',
@@ -289,7 +291,7 @@ function PackingScanner({ list, user, onClose }) {
         return;
       }
 
-      vibrate(80);
+      vibrate(80, 'success');
       const isComplete = res.entry.packedQty >= res.entry.quantity;
       toast.success(
         isComplete
@@ -321,7 +323,7 @@ function PackingScanner({ list, user, onClose }) {
       lastScanRef.current = { key, at: now };
 
       if (!res.ok) {
-        vibrate([30, 40, 30]);
+        vibrate([30, 40, 30], 'error');
         if (res.status === 'deleted_item') {
           setScanResult({
             tone: 'red',
@@ -342,6 +344,7 @@ function PackingScanner({ list, user, onClose }) {
   const { videoRef, status, error, start, stop, switchCamera, torchSupported, torchOn, toggleTorch, facing } = scanner;
 
   useEffect(() => {
+    unlockAudio();
     start();
     return () => stop();
   }, [start, stop]);

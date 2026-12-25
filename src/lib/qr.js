@@ -212,14 +212,27 @@ export function verifyQrPayload(text, findItemById, options = {}) {
   };
 }
 
+// Cache rendered QR images so repeated views (lists, modal reopen, PDF) are instant.
+const qrImageCache = new Map();
+
 export async function qrDataUrl(payload, size = 260) {
-  return QRCode.toDataURL(payload, {
+  const key = `${size}|${payload}`;
+  const cached = qrImageCache.get(key);
+  if (cached) return cached;
+  const promise = QRCode.toDataURL(payload, {
     // High error correction keeps the label readable through scratches and scuffs.
     errorCorrectionLevel: 'Q',
     margin: 1,
     width: size,
     color: { dark: '#0B1B3A', light: '#FFFFFF' },
   });
+  qrImageCache.set(key, promise);
+  if (qrImageCache.size > 600) {
+    const firstKey = qrImageCache.keys().next().value;
+    qrImageCache.delete(firstKey);
+  }
+  promise.catch(() => qrImageCache.delete(key));
+  return promise;
 }
 
 function keyMatches(key, norm) {

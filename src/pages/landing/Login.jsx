@@ -10,7 +10,6 @@ import {
   Clock,
   Eye,
   EyeOff,
-  Hash,
   KeyRound,
   Lock,
   Mail,
@@ -25,9 +24,8 @@ import {
   Users,
 } from 'lucide-react';
 import { Logo, LogoMark } from '../../components/Logo';
-import { Button, Field, Input, Select } from '../../components/ui';
+import { Button, Field, Input } from '../../components/ui';
 import { useAuth, homeFor } from '../../context/AuthContext';
-import { EVENT_NAMES } from '../../lib/events';
 import { cn } from '../../lib/utils';
 
 const HIGHLIGHTS = [
@@ -66,9 +64,6 @@ export default function Login() {
     name: '',
     email: '',
     phone: '',
-    rollNo: '',
-    team: '',
-    event: '',
     password: '',
     confirmPassword: '',
   });
@@ -175,7 +170,8 @@ export default function Login() {
 
     if (name.length < 2) nextErrors.name = 'Enter your full name.';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) nextErrors.email = 'Enter a valid email address.';
-    if (!signupForm.event.trim()) nextErrors.event = 'Select the event you are participating in.';
+    const phoneDigits = signupForm.phone.replace(/\D/g, '');
+    if (phoneDigits.length !== 10) nextErrors.phone = 'Enter a 10-digit mobile number.';
     if (signupForm.password.length < 6) nextErrors.password = 'Password must be at least 6 characters.';
     if (signupForm.confirmPassword !== signupForm.password) {
       nextErrors.confirmPassword = 'Passwords do not match.';
@@ -191,10 +187,7 @@ export default function Login() {
       const result = await registerParticipant({
         name,
         email: cleanEmail,
-        phone: signupForm.phone.trim(),
-        rollNo: signupForm.rollNo.trim(),
-        team: signupForm.team.trim() || 'General',
-        event: signupForm.event.trim(),
+        phone: phoneDigits,
         password: signupForm.password,
       });
 
@@ -212,9 +205,6 @@ export default function Login() {
         name: '',
         email: '',
         phone: '',
-        rollNo: '',
-        team: '',
-        event: '',
         password: '',
         confirmPassword: '',
       });
@@ -619,57 +609,30 @@ export default function Login() {
                       />
                     </Field>
 
-                    <div className="grid gap-3.5 sm:grid-cols-2">
-                      <Field label="Phone" htmlFor="signup-phone">
-                        <Input
-                          id="signup-phone"
-                          type="tel"
-                          inputMode="tel"
-                          icon={Phone}
-                          placeholder="+91 …"
-                          value={signupForm.phone}
-                          onChange={(e) => updateSignupField('phone', e.target.value)}
-                        />
-                      </Field>
-                      <Field label="Roll / member ID" htmlFor="signup-roll">
-                        <Input
-                          id="signup-roll"
-                          icon={Hash}
-                          placeholder="e.g. RV-058"
-                          value={signupForm.rollNo}
-                          onChange={(e) => updateSignupField('rollNo', e.target.value)}
-                          maxLength={20}
-                        />
-                      </Field>
-                    </div>
+                    <Field
+                      label="Mobile number"
+                      htmlFor="signup-phone"
+                      required
+                      error={signupFieldErrors.phone}
+                      hint="Enter 10 digits without country code."
+                    >
+                      <Input
+                        id="signup-phone"
+                        type="tel"
+                        inputMode="numeric"
+                        icon={Phone}
+                        placeholder="10-digit mobile number"
+                        maxLength={10}
+                        value={signupForm.phone}
+                        onChange={(e) =>
+                          updateSignupField('phone', e.target.value.replace(/\D/g, '').slice(0, 10))
+                        }
+                      />
+                    </Field>
 
-                    <div className="grid gap-3.5 sm:grid-cols-2">
-                      <Field label="Sub-team" htmlFor="signup-team">
-                        <Input
-                          id="signup-team"
-                          placeholder="e.g. Electronics"
-                          value={signupForm.team}
-                          onChange={(e) => updateSignupField('team', e.target.value)}
-                          maxLength={40}
-                        />
-                      </Field>
-                      <Field label="Event" htmlFor="signup-event" required error={signupFieldErrors.event}>
-                        <Select
-                          id="signup-event"
-                          value={signupForm.event}
-                          onChange={(e) => updateSignupField('event', e.target.value)}
-                        >
-                          <option value="" disabled>
-                            Select event…
-                          </option>
-                          {EVENT_NAMES.map((name) => (
-                            <option key={name} value={name}>
-                              {name}
-                            </option>
-                          ))}
-                        </Select>
-                      </Field>
-                    </div>
+                    <p className="rounded-xl bg-blue-50/70 px-3.5 py-3 text-xs leading-relaxed text-blue-900">
+                      Your member ID, sub-team and event are allotted by the administrator after approval.
+                    </p>
 
                     <div className="grid gap-3.5 sm:grid-cols-2">
                       <Field

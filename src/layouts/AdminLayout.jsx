@@ -16,8 +16,6 @@ import {
   PackageCheck,
   PanelLeftClose,
   PanelLeftOpen,
-  PlusCircle,
-  QrCode,
   ScanLine,
   Search,
   Settings,
@@ -26,6 +24,8 @@ import {
   Undo2,
   User,
   Users,
+  ShieldCheck,
+  ArrowLeft,
   Wallet,
 } from 'lucide-react';
 import { Logo } from '../components/Logo';
@@ -35,42 +35,45 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../lib/store';
 import { aggregate, unreadCountFor } from '../lib/metrics';
 import { cn } from '../lib/utils';
+import { canAccess, firstAdminPath, levelFor, levelMeta, moduleByKey, moduleForPath } from '../lib/permissions';
 
 const NAV_GROUPS = [
   {
     label: 'Workspace',
     items: [
-      { to: '/admin', label: 'Overview', icon: LayoutDashboard, end: true },
-      { to: '/admin/inventory', label: 'Inventory', icon: Package },
-      { to: '/admin/add-item', label: 'Add Item', icon: PlusCircle },
-      { to: '/admin/labels', label: 'QR Labels', icon: QrCode },
-      { to: '/admin/id-cards', label: 'ID Cards', icon: IdCard },
-      { to: '/admin/scan', label: 'QR Scanner', icon: ScanLine },
+      { to: '/admin', label: 'Overview', icon: LayoutDashboard, end: true, module: null },
+      { to: '/admin/inventory', label: 'Inventory', icon: Package, module: 'inventory' },
+      { to: '/admin/id-cards', label: 'ID Cards', icon: IdCard, module: 'id-cards' },
+      { to: '/admin/scan', label: 'QR Scanner', icon: ScanLine, module: 'scanner' },
     ],
   },
   {
     label: 'Operations',
     items: [
-      { to: '/admin/allocations', label: 'Allocations', icon: ClipboardList },
-      { to: '/admin/carry', label: 'Things to Carry', icon: PackageCheck },
-      { to: '/admin/event-roster', label: 'Event Manifest', icon: Trophy },
-      { to: '/admin/participants', label: 'Participants', icon: Users, badge: 'approvals' },
-      { to: '/admin/returns', label: 'Returns', icon: Undo2, badge: 'returns' },
+      { to: '/admin/allocations', label: 'Allocations', icon: ClipboardList, module: 'allocations' },
+      { to: '/admin/carry', label: 'Things to Carry', icon: PackageCheck, module: 'carry' },
+      { to: '/admin/event-roster', label: 'Event Manifest', icon: Trophy, module: 'event-roster' },
+      { to: '/admin/participants', label: 'Participants', icon: Users, badge: 'approvals', module: 'participants' },
+      { to: '/admin/returns', label: 'Returns', icon: Undo2, badge: 'returns', module: 'returns' },
     ],
+  },
+  {
+    label: 'Bag Management',
+    items: [{ to: '/admin/bags', label: 'Bag Management', icon: Package, module: 'bags' }],
   },
   {
     label: 'Finance',
     items: [
-      { to: '/admin/finance', label: 'Finance', icon: Wallet },
-      { to: '/admin/purchases', label: 'Purchases', icon: ShoppingCart },
-      { to: '/admin/reports', label: 'Reports', icon: FileText },
+      { to: '/admin/finance', label: 'Finance', icon: Wallet, module: 'finance' },
+      { to: '/admin/purchases', label: 'Purchases', icon: ShoppingCart, module: 'purchases' },
+      { to: '/admin/reports', label: 'Reports', icon: FileText, module: 'reports' },
     ],
   },
   {
     label: 'System',
     items: [
-      { to: '/admin/logs', label: 'Activity Logs', icon: History },
-      { to: '/admin/settings', label: 'Settings', icon: Settings },
+      { to: '/admin/logs', label: 'Activity Logs', icon: History, module: 'logs' },
+      { to: '/admin/settings', label: 'Settings', icon: Settings, module: 'settings' },
     ],
   },
 ];
@@ -78,14 +81,15 @@ const NAV_GROUPS = [
 const ALL_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
 
 const MOBILE_TABS = [
-  { to: '/admin', label: 'Home', icon: LayoutDashboard, end: true },
-  { to: '/admin/inventory', label: 'Inventory', icon: Package },
-  { to: '/admin/scan', label: 'Scan', icon: ScanLine, center: true },
-  { to: '/admin/finance', label: 'Finance', icon: Wallet },
+  { to: '/admin', label: 'Home', icon: LayoutDashboard, end: true, module: null },
+  { to: '/admin/inventory', label: 'Inventory', icon: Package, module: 'inventory' },
+  { to: '/admin/scan', label: 'Scan', icon: ScanLine, center: true, module: 'scanner' },
+  { to: '/admin/finance', label: 'Finance', icon: Wallet, module: 'finance' },
 ];
 
 function pageTitleFor(pathname) {
   if (pathname === '/admin') return 'Overview';
+  if (pathname.startsWith('/admin/bag')) return 'Bag Management';
   const matches = ALL_ITEMS.filter((i) => i.to !== '/admin' && pathname.startsWith(i.to)).sort((a, b) => b.to.length - a.to.length);
   return matches[0]?.label || 'Overview';
 }
@@ -97,6 +101,27 @@ export default function AdminLayout() {
   const unread = useMemo(() => unreadCountFor(state, user), [state, user]);
   const navigate = useNavigate();
   const location = useLocation();
+  const isAdminRole = user?.role === 'admin';
+
+  // Only show sections this user can open. Admins see all sections.
+  const visibleGroups = useMemo(
+    () =>
+      NAV_GROUPS.map((group) => ({
+        ...group,
+        items: group.items.filter(
+          (item) => isAdminRole || (item.module && canAccess(user, item.module, 'view')),
+        ),
+      })).filter((group) => group.items.length > 0),
+    [user, isAdminRole],
+  );
+  const visibleItems = useMemo(() => visibleGroups.flatMap((group) => group.items), [visibleGroups]);
+  const mobileTabs = useMemo(() => {
+    if (isAdminRole) return MOBILE_TABS;
+    const allowed = MOBILE_TABS.filter((tab) => tab.module && canAccess(user, tab.module, 'view'));
+    if (allowed.length > 0) return allowed;
+    const path = firstAdminPath(user);
+    return path ? [{ to: path, label: 'Section', icon: LayoutDashboard }] : [];
+  }, [user, isAdminRole]);
 
   const [collapsed, setCollapsed] = useState(() => {
     try {
@@ -197,7 +222,7 @@ export default function AdminLayout() {
         )}
 
         <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4" aria-label="Admin sections">
-          {NAV_GROUPS.map((group) => (
+          {visibleGroups.map((group) => (
             <div key={group.label}>
               {!collapsed && (
                 <p className="mb-1.5 px-3 text-[10.5px] font-bold uppercase tracking-[0.14em] text-slate-400">{group.label}</p>
@@ -244,12 +269,25 @@ export default function AdminLayout() {
         </nav>
 
         <div className={cn('shrink-0 border-t border-slate-100 p-3', collapsed && 'flex flex-col items-center gap-2')}>
+          {!isAdminRole && (
+            <Link
+              to="/app"
+              title={collapsed ? 'My workspace' : undefined}
+              className={cn(
+                'mb-1 flex min-h-[40px] items-center gap-3 rounded-xl px-3 text-sm font-semibold text-blue-700 transition hover:bg-blue-50',
+                collapsed && 'justify-center px-0',
+              )}
+            >
+              <ArrowLeft className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+              {!collapsed && <span>My workspace</span>}
+            </Link>
+          )}
           <div className={cn('flex items-center gap-3 rounded-xl bg-slate-50 p-2.5', collapsed && 'justify-center bg-transparent p-0')}>
             <Avatar name={user?.name} size="sm" tone="blue" />
             {!collapsed && (
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[13px] font-semibold text-navy-900">{user?.name}</p>
-                <p className="truncate text-[11px] text-slate-500">Administrator</p>
+                <p className="truncate text-[11px] text-slate-500">{isAdminRole ? 'Administrator' : 'Staff access'}</p>
               </div>
             )}
             {!collapsed && (
@@ -337,7 +375,7 @@ export default function AdminLayout() {
                 <Avatar name={user?.name} size="sm" tone="blue" className="hidden sm:inline-flex" />
                 <span className="hidden text-left lg:block">
                   <span className="block max-w-[130px] truncate text-[13px] font-semibold leading-tight text-navy-900">{user?.name}</span>
-                  <span className="block text-[11px] leading-tight text-slate-500">Administrator</span>
+                  <span className="block text-[11px] leading-tight text-slate-500">{isAdminRole ? 'Administrator' : 'Staff access'}</span>
                 </span>
                 <ChevronDown className="hidden h-4 w-4 text-slate-400 lg:block" aria-hidden="true" />
                 <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-700 lg:hidden">
@@ -360,6 +398,17 @@ export default function AdminLayout() {
                       <p className="truncate text-xs text-slate-500">{user?.email}</p>
                     </div>
                     <div className="my-1 h-px bg-slate-100" />
+                    {!isAdminRole && (
+                      <Link
+                        to="/app"
+                        role="menuitem"
+                        onClick={() => setProfileOpen(false)}
+                        className="flex min-h-[44px] items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-blue-700 transition hover:bg-blue-50"
+                      >
+                        <ArrowLeft className="h-4 w-4 text-blue-500" aria-hidden="true" />
+                        My workspace
+                      </Link>
+                    )}
                     <Link
                       to="/admin/settings"
                       role="menuitem"
@@ -396,6 +445,21 @@ export default function AdminLayout() {
 
         <main className="flex-1 px-4 pb-28 pt-5 sm:px-6 lg:px-8 lg:pb-12 lg:pt-7">
           <div className="mx-auto w-full max-w-[1400px]">
+            {!isAdminRole && (() => {
+              const modKey = moduleForPath(location.pathname);
+              const mod = moduleByKey(modKey);
+              const lvl = modKey ? levelFor(user, modKey) : null;
+              const meta = levelMeta(lvl);
+              if (!mod || !meta) return null;
+              return (
+                <div className="mb-5 flex flex-wrap items-center gap-2 rounded-2xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-[13px] leading-relaxed text-blue-900">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-blue-600" aria-hidden="true" />
+                  <span>
+                    <strong className="font-semibold">{meta.label}</strong> access to {mod.label}. {meta.description}
+                  </span>
+                </div>
+              );
+            })()}
             <Outlet />
           </div>
         </main>
@@ -406,8 +470,8 @@ export default function AdminLayout() {
         className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200/80 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl lg:hidden"
         aria-label="Mobile navigation"
       >
-        <div className="mx-auto grid h-[64px] max-w-lg grid-cols-5 items-stretch px-1">
-          {MOBILE_TABS.map((tab) => {
+        <div className="mx-auto grid h-[64px] max-w-lg items-stretch px-1" style={{ gridTemplateColumns: `repeat(${mobileTabs.length + 1}, minmax(0, 1fr))` }}>
+          {mobileTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive =
               tab.end ? location.pathname === tab.to : location.pathname.startsWith(tab.to.split('?')[0]);
@@ -484,13 +548,13 @@ export default function AdminLayout() {
                     <p className="truncate text-xs text-slate-500">{user?.email}</p>
                   </div>
                 </div>
-                <Badge tone="navy">Admin</Badge>
+                <Badge tone="navy">{isAdminRole ? 'Admin' : 'Staff'}</Badge>
               </div>
 
               <div className="flex-1 overflow-y-auto px-4 pb-4">
                 <p className="px-1 pb-2 text-[11px] font-bold uppercase tracking-[0.14em] text-slate-400">All sections</p>
                 <div className="grid grid-cols-2 gap-2">
-                  {ALL_ITEMS.filter((i) => !['/admin'].includes(i.to)).map((item) => {
+                  {visibleItems.filter((i) => !['/admin'].includes(i.to)).map((item) => {
                     const Icon = item.icon;
                     const count = badgeFor(item);
                     const active = location.pathname.startsWith(item.to);

@@ -24,6 +24,8 @@ import {
 import { PurchaseModal } from './Finance';
 import { useStore } from '../../lib/store';
 import { useToast } from '../../context/ToastContext';
+import { useAuth } from '../../context/AuthContext';
+import { canAccess } from '../../lib/permissions';
 import {
   cn,
   downloadFile,
@@ -59,6 +61,8 @@ function SpendStat({ icon: Icon, label, value, sub, tone = 'blue' }) {
 
 export default function Purchases() {
   const state = useStore();
+  const { user } = useAuth();
+  const canEntry = canAccess(user, 'purchases', 'entry') || canAccess(user, 'finance', 'entry');
   const toast = useToast();
   const sym = state.settings.currency;
 
@@ -162,9 +166,11 @@ export default function Purchases() {
               <span className="hidden sm:inline">Export CSV</span>
               <span className="sm:hidden">Export</span>
             </Button>
-            <Button size="md" onClick={() => setModalOpen(true)}>
-              <Plus className="h-4 w-4" aria-hidden="true" /> Record purchase
-            </Button>
+            {canEntry && (
+              <Button size="md" onClick={() => setModalOpen(true)}>
+                <Plus className="h-4 w-4" aria-hidden="true" /> Record purchase
+              </Button>
+            )}
           </>
         }
       />
@@ -276,9 +282,11 @@ export default function Purchases() {
               hasFilters ? (
                 <Button variant="secondary" size="md" onClick={reset}>Clear filters</Button>
               ) : (
-                <Button size="md" onClick={() => setModalOpen(true)}>
-                  <Plus className="h-4 w-4" aria-hidden="true" /> Record purchase
-                </Button>
+                canEntry && (
+                  <Button size="md" onClick={() => setModalOpen(true)}>
+                    <Plus className="h-4 w-4" aria-hidden="true" /> Record purchase
+                  </Button>
+                )
               )
             }
           />

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   Archive,
   Boxes,
@@ -10,6 +10,7 @@ import {
   Printer,
   QrCode,
   RotateCcw,
+  ShieldAlert,
   SlidersHorizontal,
   Tag,
   Trash2,
@@ -21,24 +22,29 @@ import {
   ConfirmDialog,
   EmptyState,
   IconButton,
+  Modal,
   PageHeader,
   ProgressBar,
   SearchInput,
   Select,
-  buttonClasses,
 } from '../../components/ui';
 import {
+  DamageRemoveModal,
   ItemDetailsModal,
   ItemFormModal,
   QrCodeModal,
   SecureDeleteModal,
 } from '../../components/inventory/InventoryModals';
+import { ItemImage } from '../../components/inventory/ItemImage';
+import AddItem from './AddItem';
+import LabelSheet from './LabelSheet';
 import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { archiveItem, restoreItem } from '../../lib/services';
 import { itemStatus } from '../../lib/metrics';
 import { STATUS_META, cn, formatDateTime } from '../../lib/utils';
+import { canAccess } from '../../lib/permissions';
 
 const STATUS_OPTIONS = [
   { value: 'all', label: 'All availability' },
@@ -51,8 +57,9 @@ const STATUS_OPTIONS = [
 export default function Inventory() {
   const state = useStore();
   const { user } = useAuth();
+  const canEntry = canAccess(user, 'inventory', 'entry');
+  const canManage = canAccess(user, 'inventory', 'full');
   const toast = useToast();
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const urlQuery = searchParams.get('q') || '';
 
@@ -66,6 +73,9 @@ export default function Inventory() {
   const [qrItem, setQrItem] = useState(null);
   const [archiveTarget, setArchiveTarget] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [damageOpen, setDamageOpen] = useState(false);
+  const [labelsState, setLabelsState] = useState({ open: false, ids: null, fromAdded: false });
 
   useEffect(() => {
     if (urlQuery) {
@@ -150,6 +160,23 @@ export default function Inventory() {
 
   const visibleUnits = filtered.filter((i) => !i.archived).reduce((s, i) => s + i.quantityAvailable, 0);
 
+  const openLabels = () => {
+    setLabelsState({
+      open: true,
+      ids: printable.length > 0 ? printable.map((i) => i.id) : null,
+      fromAdded: false,
+    });
+  };
+  const closeLabels = () => setLabelsState((s) => ({ ...s, open: false }));
+  const handleItemsCreated = (ids) => {
+    setAddOpen(false);
+    setLabelsState({ open: true, ids, fromAdded: true });
+  };
+  const switchToAddItem = () => {
+    setLabelsState((s) => ({ ...s, open: false }));
+    setAddOpen(true);
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
@@ -157,25 +184,24 @@ export default function Inventory() {
         subtitle="Search, filter and manage every tracked component in the lab."
         actions={
           <>
-            <Button
-              variant="secondary"
-              size="md"
-              onClick={() =>
-                navigate(
-                  printable.length > 0
-                    ? `/admin/labels?items=${printable.map((i) => i.id).join(',')}`
-                    : '/admin/labels',
-                )
-              }
-            >
+            <Button variant="secondary" size="md" onClick={openLabels}>
               <Printer className="h-4 w-4" aria-hidden="true" />
               <span className="hidden sm:inline">Print labels</span>
               <span className="sm:hidden">Labels</span>
             </Button>
-            <Link to="/admin/add-item" className={buttonClasses({ variant: 'primary', size: 'md' })}>
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              Add item
-            </Link>
+            {canEntry && (
+              <Button variant="primary" size="md" onClick={() => setAddOpen(true)}>
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                Add item
+              </Button>
+            )}
+            {canManage && (
+              <Button variant="danger" size="md" onClick={() => setDamageOpen(true)}>
+                <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Damage / Remove</span>
+                <span className="sm:hidden">Damage</span>
+              </Button>
+            )}
           </>
         }
       />
@@ -234,11 +260,11 @@ export default function Inventory() {
             action={
               hasFilters ? (
                 <Button variant="secondary" size="md" onClick={resetFilters}>Clear filters</Button>
-              ) : (
-                <Link to="/admin/add-item" className={buttonClasses({ variant: 'primary', size: 'md' })}>
+              ) : canEntry ? (
+                <Button variant="primary" size="md" onClick={() => setAddOpen(true)}>
                   <Plus className="h-4 w-4" aria-hidden="true" /> Add item
-                </Link>
-              )
+                </Button>
+              ) : null
             }
           />
         </Card>
@@ -267,9 +293,7 @@ export default function Inventory() {
                       <tr key={item.id} className="group transition-colors hover:bg-slate-50/60">
                         <td className="px-5 py-3">
                           <button type="button" onClick={() => openDetails(item)} className="flex items-center gap-3 text-left">
-                            <span className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-xl', item.trackingType === 'individual' ? 'bg-violet-50 text-violet-600' : 'bg-blue-50 text-blue-600')}>
-                              {item.trackingType === 'individual' ? <Tag className="h-[18px] w-[18px]" aria-hidden="true" /> : <Boxes className="h-[18px] w-[18px]" aria-hidden="true" />}
-                            </span>
+                            <ItemImage item={item} />
                             <span className="min-w-0">
                               <span className="block truncate font-semibold text-navy-900 group-hover:text-blue-700">{item.name}</span>
                               <span className="block text-xs text-slate-500">
@@ -296,24 +320,28 @@ export default function Inventory() {
                             <IconButton label="View details" size="iconSm" onClick={() => openDetails(item)}>
                               <Eye className="h-4 w-4" />
                             </IconButton>
-                            <IconButton label="Edit item" size="iconSm" onClick={() => openEdit(item)}>
-                              <Pencil className="h-4 w-4" />
-                            </IconButton>
                             <IconButton label="View QR label" size="iconSm" onClick={() => openQr(item)}>
                               <QrCode className="h-4 w-4" />
                             </IconButton>
-                            {item.archived ? (
-                              <IconButton label="Restore item" size="iconSm" onClick={() => handleRestore(item)}>
-                                <RotateCcw className="h-4 w-4" />
-                              </IconButton>
-                            ) : (
-                              <IconButton label="Archive item" size="iconSm" onClick={() => openArchive(item)} className="hover:bg-amber-50 hover:text-amber-700">
-                                <Archive className="h-4 w-4" />
-                              </IconButton>
+                            {canManage && (
+                              <>
+                                <IconButton label="Edit item" size="iconSm" onClick={() => openEdit(item)}>
+                                  <Pencil className="h-4 w-4" />
+                                </IconButton>
+                                {item.archived ? (
+                                  <IconButton label="Restore item" size="iconSm" onClick={() => handleRestore(item)}>
+                                    <RotateCcw className="h-4 w-4" />
+                                  </IconButton>
+                                ) : (
+                                  <IconButton label="Archive item" size="iconSm" onClick={() => openArchive(item)} className="hover:bg-amber-50 hover:text-amber-700">
+                                    <Archive className="h-4 w-4" />
+                                  </IconButton>
+                                )}
+                                <IconButton label="Delete item permanently" size="iconSm" onClick={() => openDelete(item)} className="hover:bg-rose-50 hover:text-rose-600">
+                                  <Trash2 className="h-4 w-4" />
+                                </IconButton>
+                              </>
                             )}
-                            <IconButton label="Delete item permanently" size="iconSm" onClick={() => openDelete(item)} className="hover:bg-rose-50 hover:text-rose-600">
-                              <Trash2 className="h-4 w-4" />
-                            </IconButton>
                           </div>
                         </td>
                       </tr>
@@ -333,9 +361,7 @@ export default function Inventory() {
               return (
                 <Card key={item.id} className="flex flex-col p-4">
                   <div className="flex items-start gap-3">
-                    <span className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-xl', item.trackingType === 'individual' ? 'bg-violet-50 text-violet-600' : 'bg-blue-50 text-blue-600')}>
-                      {item.trackingType === 'individual' ? <Tag className="h-[18px] w-[18px]" aria-hidden="true" /> : <Boxes className="h-[18px] w-[18px]" aria-hidden="true" />}
-                    </span>
+                    <ItemImage item={item} />
                     <div className="min-w-0 flex-1">
                       <button type="button" onClick={() => openDetails(item)} className="block w-full text-left">
                         <p className="line-clamp-2 text-[14.5px] font-semibold leading-snug text-navy-900">{item.name}</p>
@@ -366,17 +392,21 @@ export default function Inventory() {
                     <IconButton label="View QR label" variant="secondary" onClick={() => openQr(item)}>
                       <QrCode className="h-4 w-4" />
                     </IconButton>
-                    <IconButton label="Edit item" variant="secondary" onClick={() => openEdit(item)}>
-                      <Pencil className="h-4 w-4" />
-                    </IconButton>
-                    {item.archived ? (
-                      <IconButton label="Restore item" variant="secondary" onClick={() => handleRestore(item)}>
-                        <RotateCcw className="h-4 w-4" />
-                      </IconButton>
-                    ) : (
-                      <IconButton label="Archive item" variant="secondary" onClick={() => openArchive(item)}>
-                        <Archive className="h-4 w-4" />
-                      </IconButton>
+                    {canManage && (
+                      <>
+                        <IconButton label="Edit item" variant="secondary" onClick={() => openEdit(item)}>
+                          <Pencil className="h-4 w-4" />
+                        </IconButton>
+                        {item.archived ? (
+                          <IconButton label="Restore item" variant="secondary" onClick={() => handleRestore(item)}>
+                            <RotateCcw className="h-4 w-4" />
+                          </IconButton>
+                        ) : (
+                          <IconButton label="Archive item" variant="secondary" onClick={() => openArchive(item)}>
+                            <Archive className="h-4 w-4" />
+                          </IconButton>
+                        )}
+                      </>
                     )}
                   </div>
                 </Card>
@@ -406,6 +436,36 @@ export default function Inventory() {
         <ItemFormModal open item={formState.item} onClose={() => setFormState(null)} />
       )}
       {qrItem && <QrCodeModal open item={qrItem} onClose={() => setQrItem(null)} />}
+
+      <DamageRemoveModal open={damageOpen} onClose={() => setDamageOpen(false)} />
+
+      <Modal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        title="Add inventory items"
+        description="Register a single component or several at once. Every new item gets a signed QR sticker you can print right away."
+        size="xl"
+      >
+        <AddItem embedded onClose={() => setAddOpen(false)} onCreated={handleItemsCreated} />
+      </Modal>
+
+      <Modal
+        open={labelsState.open}
+        onClose={closeLabels}
+        title="QR label sheet"
+        description="Pick items, preview the A4 sheet and print secure 30 mm QR stickers."
+        size="xl"
+      >
+        {labelsState.open && (
+          <LabelSheet
+            key={labelsState.ids ? labelsState.ids.join(',') : `all-${labelsState.fromAdded ? 'added' : 'plain'}`}
+            embedded
+            initialItemIds={labelsState.ids}
+            fromAdded={labelsState.fromAdded}
+            onAddItem={switchToAddItem}
+          />
+        )}
+      </Modal>
       <SecureDeleteModal
         open={Boolean(deleteTarget)}
         item={deleteTarget}

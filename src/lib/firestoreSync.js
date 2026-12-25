@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { mutate } from './store';
+import { isStaffUser } from './permissions';
 import { buildSeed } from './seed';
 
 /**
@@ -48,6 +49,7 @@ const DEFAULT_SETTINGS = {
 
 let activeUnsubs = [];
 let activeSyncUserId = null;
+let activeSyncStaff = null;
 
 export function stopFirestoreSync() {
   activeUnsubs.forEach((unsub) => {
@@ -59,6 +61,7 @@ export function stopFirestoreSync() {
   });
   activeUnsubs = [];
   activeSyncUserId = null;
+  activeSyncStaff = null;
 }
 
 export function isFirestoreSyncActive() {
@@ -85,6 +88,9 @@ export function emptyWorkspace(currentUser) {
     deletedItems: [],
     canceledIdCards: [],
     qrRegistry: [],
+    bags: [],
+    bagContents: [],
+    bagAuditLogs: [],
     prizes: [],
     purchases: [],
     notifications: [],
@@ -148,21 +154,26 @@ export async function markUserEmailVerified(uid) {
  */
 export function startFirestoreSync(user, onReady) {
   if (!user?.id) return () => {};
-  if (activeSyncUserId === user.id && activeUnsubs.length > 0) {
+  const staffNow = isStaffUser(user);
+  if (activeSyncUserId === user.id && activeUnsubs.length > 0 && activeSyncStaff === staffNow) {
     onReady?.();
     return stopFirestoreSync;
   }
 
   stopFirestoreSync();
   activeSyncUserId = user.id;
+  activeSyncStaff = staffNow;
 
   // Reset store to live workspace shape with the signed-in user immediately.
   mutate(() => emptyWorkspace(user));
 
   const isAdmin = user.role === 'admin';
+  // Participants with delegated admin access load the same collections as admins.
+  // Firestore security rules decide which documents they can read or write.
+  const fullAccess = isAdmin || isStaffUser(user);
   const loaded = new Set();
-  const expected = isAdmin
-    ? ['users', 'inventory', 'allocations', 'returnRequests', 'carryLists', 'deletedItems', 'canceledIdCards', 'qrRegistry', 'prizes', 'purchases', 'notifications', 'logs', 'settings']
+  const expected = fullAccess
+    ? ['users', 'inventory', 'allocations', 'returnRequests', 'carryLists', 'deletedItems', 'canceledIdCards', 'qrRegistry', 'bags', 'bagContents', 'bagAuditLogs', 'prizes', 'purchases', 'notifications', 'logs', 'settings']
     : ['users', 'inventory', 'allocations', 'returnRequests', 'carryLists', 'notifications', 'settings'];
 
   let readyCalled = false;
@@ -185,7 +196,7 @@ export function startFirestoreSync(user, onReady) {
   const register = (unsub) => activeUnsubs.push(unsub);
   register(() => clearTimeout(readyTimer));
 
-  if (isAdmin) {
+  if (fullAccess) {
     register(
       onSnapshot(
         collection(db, 'users'),
@@ -244,7 +255,7 @@ export function startFirestoreSync(user, onReady) {
     ),
   );
 
-  const allocRef = isAdmin
+  const allocRef = fullAccess
     ? collection(db, 'allocations')
     : query(collection(db, 'allocations'), where('participantId', '==', user.id));
   register(
@@ -264,7 +275,7 @@ export function startFirestoreSync(user, onReady) {
     ),
   );
 
-  const reqRef = isAdmin
+  const reqRef = fullAccess
     ? collection(db, 'returnRequests')
     : query(collection(db, 'returnRequests'), where('participantId', '==', user.id));
   register(
@@ -284,7 +295,7 @@ export function startFirestoreSync(user, onReady) {
     ),
   );
 
-  if (isAdmin) {
+  if (fullAccess) {
     register(
       onSnapshot(
         collection(db, 'prizes'),
@@ -338,7 +349,7 @@ export function startFirestoreSync(user, onReady) {
     );
   }
 
-  const notifRef = isAdmin
+  const notifRef = fullAccess
     ? collection(db, 'notifications')
     : query(collection(db, 'notifications'), where('audience', '==', user.id));
   register(
@@ -375,7 +386,7 @@ export function startFirestoreSync(user, onReady) {
     ),
   );
 
-  if (isAdmin) {
+  if (fullAccess) {
     register(
       onSnapshot(
         collection(db, 'deletedItems'),
@@ -424,6 +435,57 @@ export function startFirestoreSync(user, onReady) {
         },
       ),
     );
+
+    // Bag Management collections (admin only).
+    register(
+      onSnapshot(
+        collection(db, 'bags'),
+        (snap) => {
+          const bags = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => String(b.registrationDate || '').localeCompare(String(a.registrationDate || '')));
+          mutate((s) => ({ ...s, bags }));
+          markLoaded('bags');
+        },
+        (err) => {
+          handleSnapshotError('bags', err);
+          markLoaded('bags');
+        },
+      ),
+    );
+
+    register(
+      onSnapshot(
+        collection(db, 'bagContents'),
+        (snap) => {
+          const bagContents = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          mutate((s) => ({ ...s, bagContents }));
+          markLoaded('bagContents');
+        },
+        (err) => {
+          handleSnapshotError('bagContents', err);
+          markLoaded('bagContents');
+        },
+      ),
+    );
+
+    register(
+      onSnapshot(
+        collection(db, 'bagAuditLogs'),
+        (snap) => {
+          const bagAuditLogs = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+            .slice(0, 500);
+          mutate((s) => ({ ...s, bagAuditLogs }));
+          markLoaded('bagAuditLogs');
+        },
+        (err) => {
+          handleSnapshotError('bagAuditLogs', err);
+          markLoaded('bagAuditLogs');
+        },
+      ),
+    );
   }
 
   register(
@@ -454,10 +516,14 @@ export function fsSet(colName, docId, data) {
 }
 
 export function fsUpdate(colName, docId, patch) {
-  if (!colName || !docId || !isFirestoreSyncActive()) return;
-  updateDoc(doc(db, colName, docId), sanitizeForFirestore(patch)).catch((err) => {
-    console.warn(`[RoboVault Firestore] Failed to update ${colName}/${docId}:`, err);
-  });
+  if (!colName || !docId || !isFirestoreSyncActive()) return Promise.resolve(true);
+  return updateDoc(doc(db, colName, docId), sanitizeForFirestore(patch)).then(
+    () => true,
+    (err) => {
+      console.warn(`[RoboVault Firestore] Failed to update ${colName}/${docId}:`, err);
+      return false;
+    },
+  );
 }
 
 export function fsDelete(colName, docId) {

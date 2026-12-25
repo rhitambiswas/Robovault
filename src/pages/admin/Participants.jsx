@@ -5,12 +5,14 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  KeyRound,
   Mail,
   MapPin,
   PackageCheck,
   Phone,
   RotateCcw,
   Search,
+  ShieldCheck,
   Trophy,
   UserPlus,
   Users,
@@ -41,8 +43,11 @@ import {
   createParticipant,
   rejectParticipant,
   setParticipantActive,
+  setParticipantPermissions,
   updateParticipant,
 } from '../../lib/services';
+import { ADMIN_MODULES, ACCESS_LEVELS, canAccess, levelMeta, modulesWithAccess, normalizePermissions } from '../../lib/permissions';
+import CaptchaField, { makeCaptchaCode } from '../../components/security/CaptchaField';
 import { carryListStats, visibleAllocations } from '../../lib/metrics';
 import {
   STATUS_META,
@@ -119,6 +124,8 @@ function ParticipantFormModal({ participant, onClose }) {
   const { user } = useAuth();
   const toast = useToast();
   const isEdit = Boolean(participant);
+  const initialCustomEvent =
+    participant?.event && !EVENT_NAMES.includes(participant.event) ? participant.event : '';
   const [form, setForm] = useState({
     name: participant?.name || '',
     email: participant?.email || '',
@@ -128,6 +135,8 @@ function ParticipantFormModal({ participant, onClose }) {
     title: participant?.title || '',
     event: participant?.event || '',
   });
+  const [customEvent, setCustomEvent] = useState(initialCustomEvent);
+  const [eventCustom, setEventCustom] = useState(Boolean(initialCustomEvent));
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
 
@@ -141,12 +150,19 @@ function ParticipantFormModal({ participant, onClose }) {
     const next = {};
     if (form.name.trim().length < 2) next.name = 'Enter the participant’s full name.';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) next.email = 'Enter a valid email address.';
-    if (!form.event.trim()) next.event = 'Choose the event this participant will play.';
+    const phoneDigits = form.phone.replace(/\D/g, '');
+    const phoneChanged = form.phone.trim() !== String(participant?.phone || '').trim();
+    if (phoneChanged && phoneDigits.length !== 10) next.phone = 'Enter a 10-digit mobile number.';
+    const resolvedEvent = eventCustom ? customEvent.trim() : form.event.trim();
+    if (!resolvedEvent) next.event = eventCustom ? 'Enter the custom event name.' : 'Choose the event this participant will play.';
+    else if (resolvedEvent.length > 60) next.event = 'Keep the event name under 60 characters.';
     setErrors(next);
     if (Object.keys(next).length > 0) return;
 
     setSaving(true);
-    const res = isEdit ? updateParticipant(participant.id, form, user) : createParticipant(form, user);
+    const payload = { ...form, phone: phoneDigits, event: resolvedEvent };
+    if (!isEdit) delete payload.rollNo;
+    const res = isEdit ? updateParticipant(participant.id, payload, user) : createParticipant(payload, user);
     setSaving(false);
     if (!res.ok) {
       toast.error(res.error);
@@ -154,7 +170,11 @@ function ParticipantFormModal({ participant, onClose }) {
       setErrors(lower.includes('email') ? { email: res.error } : lower.includes('event') ? { event: res.error } : {});
       return;
     }
-    toast.success(isEdit ? `${form.name.trim()} updated` : `${form.name.trim()} added to the team`);
+    toast.success(
+      isEdit
+        ? `${form.name.trim()} updated`
+        : `${form.name.trim()} added · member ID ${res.user?.rollNo || 'allotted'}`,
+    );
     onClose();
   };
 
@@ -186,13 +206,28 @@ function ParticipantFormModal({ participant, onClose }) {
           <Field label="Email address" htmlFor="pf-email" required error={errors.email}>
             <Input id="pf-email" type="email" inputMode="email" value={form.email} onChange={(e) => set('email', e.target.value)} placeholder="name@robovault.demo" autoComplete="off" />
           </Field>
-          <Field label="Phone" htmlFor="pf-phone">
-            <Input id="pf-phone" type="tel" inputMode="tel" value={form.phone} onChange={(e) => set('phone', e.target.value)} placeholder="+91 …" autoComplete="off" />
+          <Field label="Mobile number" htmlFor="pf-phone" error={errors.phone} hint="10 digits.">
+            <Input
+              id="pf-phone"
+              type="tel"
+              inputMode="numeric"
+              value={form.phone}
+              onChange={(e) => set('phone', e.target.value.replace(/\D/g, '').slice(0, 10))}
+              placeholder="10-digit mobile number"
+              maxLength={10}
+              autoComplete="off"
+            />
           </Field>
-          <Field label="Roll / member ID" htmlFor="pf-roll" hint="Used on allocations and reports.">
-            <Input id="pf-roll" value={form.rollNo} onChange={(e) => set('rollNo', e.target.value)} placeholder="e.g. RV-057" maxLength={20} autoComplete="off" />
-          </Field>
-          <Field label="Sub-team" htmlFor="pf-team">
+          {isEdit ? (
+            <Field label="Roll / member ID" htmlFor="pf-roll" hint="Allotted by the system.">
+              <Input id="pf-roll" value={form.rollNo || 'Will be allotted'} disabled readOnly />
+            </Field>
+          ) : (
+            <Field label="Roll / member ID" htmlFor="pf-roll" hint="Allotted by the system when you save.">
+              <Input id="pf-roll" value="Auto" disabled readOnly />
+            </Field>
+          )}
+          <Field label="Sub-team" htmlFor="pf-team" hint="Assigned by the admin.">
             <Input id="pf-team" value={form.team} onChange={(e) => set('team', e.target.value)} placeholder="e.g. Electronics" maxLength={40} autoComplete="off" />
           </Field>
           <Field
@@ -202,16 +237,43 @@ function ParticipantFormModal({ participant, onClose }) {
             error={errors.event}
             hint="Shown on the participant's dashboard and profile."
           >
-            <Select id="pf-event" value={form.event} onChange={(e) => set('event', e.target.value)}>
+            <Select
+              id="pf-event"
+              value={eventCustom ? '__custom__' : form.event}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value === '__custom__') {
+                  setEventCustom(true);
+                  set('event', '');
+                } else {
+                  setEventCustom(false);
+                  setCustomEvent('');
+                  set('event', value);
+                }
+              }}
+            >
               <option value="" disabled>Select an event…</option>
-              {form.event && !EVENT_NAMES.includes(form.event) && (
-                <option value={form.event}>{form.event}</option>
-              )}
               {EVENT_NAMES.map((name) => (
                 <option key={name} value={name}>{name}</option>
               ))}
+              <option value="__custom__">Other (custom event)…</option>
             </Select>
           </Field>
+          {eventCustom && (
+            <Field label="Custom event name" htmlFor="pf-event-custom" required error={errors.event}>
+              <Input
+                id="pf-event-custom"
+                value={customEvent}
+                onChange={(e) => {
+                  setCustomEvent(e.target.value);
+                  setErrors((err) => ({ ...err, event: undefined }));
+                }}
+                placeholder="e.g. TechFest RoboMaze"
+                maxLength={60}
+                autoComplete="off"
+              />
+            </Field>
+          )}
           <Field label="Role in team" htmlFor="pf-title" className="sm:col-span-2">
             <Input id="pf-title" value={form.title} onChange={(e) => set('title', e.target.value)} placeholder="e.g. Firmware Developer" maxLength={40} autoComplete="off" />
           </Field>
@@ -221,6 +283,157 @@ function ParticipantFormModal({ participant, onClose }) {
             For self-service sign-in, participants should register using the <strong className="font-semibold">Create account</strong> tab on the login screen. Their request will appear here for one-click approval.
           </p>
         )}
+        <button type="submit" className="hidden" aria-hidden="true" tabIndex={-1} />
+      </form>
+    </Modal>
+  );
+}
+
+/* -------------------------------------------------------- admin access modal */
+
+function StaffAccessModal({ participant, onClose }) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const initial = normalizePermissions(participant?.permissions);
+  const [levels, setLevels] = useState(() => {
+    const map = {};
+    ADMIN_MODULES.forEach((mod) => {
+      map[mod.key] = initial[mod.key] || '';
+    });
+    return map;
+  });
+  const [captchaCode, setCaptchaCode] = useState(() => makeCaptchaCode());
+  const [captchaInput, setCaptchaInput] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const changed = ADMIN_MODULES.some((mod) => (levels[mod.key] || '') !== (initial[mod.key] || ''));
+  const assignedCount = ADMIN_MODULES.filter((mod) => levels[mod.key]).length;
+
+  const refreshCaptcha = () => {
+    setCaptchaCode(makeCaptchaCode());
+    setCaptchaInput('');
+  };
+
+  const clearAll = () => {
+    const map = {};
+    ADMIN_MODULES.forEach((mod) => {
+      map[mod.key] = '';
+    });
+    setLevels(map);
+    setError('');
+    refreshCaptcha();
+  };
+
+  const submit = (e) => {
+    e?.preventDefault?.();
+    setError('');
+    if (!changed) {
+      setError('Change at least one section before you save.');
+      return;
+    }
+    if (!captchaInput.trim() || captchaInput.trim().toUpperCase() !== captchaCode) {
+      setError('The CAPTCHA code is wrong. Type the new code and try again.');
+      setCaptchaCode(makeCaptchaCode());
+      setCaptchaInput('');
+      return;
+    }
+    const next = {};
+    ADMIN_MODULES.forEach((mod) => {
+      if (levels[mod.key]) next[mod.key] = levels[mod.key];
+    });
+    setSaving(true);
+    const res = setParticipantPermissions(participant.id, next, user);
+    setSaving(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    toast.success(
+      Object.keys(next).length
+        ? `Admin access updated for ${participant.name}`
+        : `Admin access removed from ${participant.name}`,
+    );
+    onClose();
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={`Admin access · ${participant.name}`}
+      description="Choose which admin sections this participant can see. Only the sections with access appear in their workspace."
+      size="lg"
+      footer={
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <Button variant="secondary" onClick={onClose} className="w-full sm:w-auto">Cancel</Button>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            {assignedCount > 0 && (
+              <Button variant="dangerSoft" onClick={clearAll} className="w-full sm:w-auto">
+                Remove all access
+              </Button>
+            )}
+            <Button onClick={submit} loading={saving} disabled={!changed} className="w-full sm:w-auto">
+              Save access
+            </Button>
+          </div>
+        </div>
+      }
+    >
+      <form onSubmit={submit} className="space-y-4" noValidate>
+        <div className="space-y-2.5">
+          {ADMIN_MODULES.map((mod) => {
+            const value = levels[mod.key] || '';
+            return (
+              <div
+                key={mod.key}
+                className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0">
+                  <p className="text-[13.5px] font-semibold text-navy-900">{mod.label}</p>
+                  <p className="mt-0.5 text-xs leading-relaxed text-slate-500">{mod.description}</p>
+                </div>
+                <div className="w-full shrink-0 sm:w-[170px]">
+                  <Select
+                    aria-label={`${mod.label} access level`}
+                    value={value}
+                    onChange={(e) => {
+                      const value2 = e.target.value;
+                      setLevels((prev) => ({ ...prev, [mod.key]: value2 }));
+                      setError('');
+                    }}
+                  >
+                    <option value="">No access</option>
+                    {ACCESS_LEVELS.map((lvl) => (
+                      <option key={lvl.key} value={lvl.key}>{lvl.label}</option>
+                    ))}
+                  </Select>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="rounded-xl bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-600">
+          <p><strong className="font-semibold text-navy-900">View only</strong> can open and read the section.</p>
+          <p><strong className="font-semibold text-navy-900">Entry only</strong> can add new records and do daily actions.</p>
+          <p><strong className="font-semibold text-navy-900">Total control</strong> can add, edit and delete.</p>
+        </div>
+
+        <CaptchaField
+          code={captchaCode}
+          input={captchaInput}
+          onInputChange={(v) => {
+            setCaptchaInput(v);
+            setError('');
+          }}
+          onRefresh={() => {
+            refreshCaptcha();
+            setError('');
+          }}
+          error={error}
+          id="staff-access-captcha"
+        />
         <button type="submit" className="hidden" aria-hidden="true" tabIndex={-1} />
       </form>
     </Modal>
@@ -237,9 +450,14 @@ function ParticipantDrawer({
   onToggleActive,
   onApprove,
   onReject,
+  onManageAccess,
   toggling,
 }) {
   const state = useStore();
+  const { user } = useAuth();
+  const canEntry = canAccess(user, 'participants', 'entry');
+  const canFull = canAccess(user, 'participants', 'full');
+  const isMainAdmin = user?.role === 'admin';
   const status = accountBadge(participant);
   const isUnverified = participant.approvalStatus === 'pending_verification';
   const isPending = participant.approvalStatus === 'pending';
@@ -268,6 +486,8 @@ function ParticipantDrawer({
     [state.returnRequests, participant.id],
   );
 
+  const accessModules = useMemo(() => modulesWithAccess(participant), [participant]);
+
   const eventCarryLists = useMemo(() => {
     const needle = String(participant.event || '').trim().toLowerCase();
     if (!needle) return [];
@@ -284,34 +504,40 @@ function ParticipantDrawer({
       width="sm:max-w-lg"
       footer={
         isPending || isUnverified ? (
-          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-between">
-            <Button variant="dangerSoft" onClick={() => onReject(participant)} className="w-full sm:w-auto">
-              <X className="h-4 w-4" aria-hidden="true" /> Decline request
-            </Button>
-            <Button variant="teal" onClick={() => onApprove(participant)} className="w-full sm:w-auto">
-              <Check className="h-4 w-4" aria-hidden="true" /> {isUnverified ? 'Approve anyway' : 'Approve & activate'}
-            </Button>
-          </div>
+          canEntry ? (
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-between">
+              <Button variant="dangerSoft" onClick={() => onReject(participant)} className="w-full sm:w-auto">
+                <X className="h-4 w-4" aria-hidden="true" /> Decline request
+              </Button>
+              <Button variant="teal" onClick={() => onApprove(participant)} className="w-full sm:w-auto">
+                <Check className="h-4 w-4" aria-hidden="true" /> {isUnverified ? 'Approve anyway' : 'Approve & activate'}
+              </Button>
+            </div>
+          ) : null
         ) : (
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-between">
-            <Button
-              variant={participant.active && !isRejected ? 'dangerSoft' : 'outline'}
-              onClick={() => onToggleActive(participant)}
-              loading={toggling}
-              className="w-full sm:w-auto"
-            >
-              {participant.active && !isRejected ? (
-                <UserX className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <RotateCcw className="h-4 w-4" aria-hidden="true" />
-              )}
-              {participant.active && !isRejected
-                ? 'Deactivate account'
-                : isRejected
-                  ? 'Approve & activate'
-                  : 'Reactivate account'}
-            </Button>
-            <Button onClick={() => onEdit(participant)} className="w-full sm:w-auto">Edit details</Button>
+            {canFull && (
+              <Button
+                variant={participant.active && !isRejected ? 'dangerSoft' : 'outline'}
+                onClick={() => onToggleActive(participant)}
+                loading={toggling}
+                className="w-full sm:w-auto"
+              >
+                {participant.active && !isRejected ? (
+                  <UserX className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                )}
+                {participant.active && !isRejected
+                  ? 'Deactivate account'
+                  : isRejected
+                    ? 'Approve & activate'
+                    : 'Reactivate account'}
+              </Button>
+            )}
+            {canFull && (
+              <Button onClick={() => onEdit(participant)} className="w-full sm:w-auto">Edit details</Button>
+            )}
           </div>
         )
       }
@@ -411,6 +637,33 @@ function ParticipantDrawer({
             <dd className="mt-0.5 font-medium text-navy-900">{formatDate(participant.createdAt)}</dd>
           </div>
         </dl>
+
+        <div>
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="flex items-center gap-1.5 text-sm font-semibold text-navy-900">
+              <ShieldCheck className="h-4 w-4 text-blue-600" aria-hidden="true" />
+              Admin access
+            </h4>
+            {isMainAdmin && (
+              <Button variant="secondary" size="sm" onClick={() => onManageAccess(participant)}>
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" /> Manage access
+              </Button>
+            )}
+          </div>
+          {accessModules.length === 0 ? (
+            <p className="mt-2 rounded-xl border border-dashed border-slate-200 px-4 py-4 text-center text-[13px] text-slate-500">
+              No admin access given. This participant sees only their normal workspace.
+            </p>
+          ) : (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {accessModules.map((mod) => (
+                <Badge key={mod.key} tone={mod.level === 'full' ? 'teal' : mod.level === 'entry' ? 'blue' : 'slate'}>
+                  {mod.label} · {levelMeta(mod.level)?.label || mod.level}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </div>
 
         {eventCarryLists.length > 0 && (
           <div className="space-y-2">
@@ -528,6 +781,8 @@ function ParticipantDrawer({
 export default function Participants() {
   const state = useStore();
   const { user } = useAuth();
+  const canEntry = canAccess(user, 'participants', 'entry');
+  const canFull = canAccess(user, 'participants', 'full');
   const toast = useToast();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -536,12 +791,24 @@ export default function Participants() {
   const [formState, setFormState] = useState(null); // { participant: null | user }
   const [toggleTarget, setToggleTarget] = useState(null);
   const [rejectTarget, setRejectTarget] = useState(null);
+  const [accessTarget, setAccessTarget] = useState(null);
   const [toggling, setToggling] = useState(false);
 
   const participants = useMemo(
     () => state.users.filter((u) => u.role === 'participant').sort((a, b) => a.name.localeCompare(b.name)),
     [state.users],
   );
+
+  const eventOptions = useMemo(() => {
+    const custom = [
+      ...new Set(
+        participants
+          .map((p) => String(p.event || '').trim())
+          .filter((e) => e && !EVENT_NAMES.includes(e)),
+      ),
+    ].sort((a, b) => a.localeCompare(b));
+    return [...EVENT_NAMES, ...custom];
+  }, [participants]);
 
   const pendingApprovals = useMemo(
     () =>
@@ -621,9 +888,11 @@ export default function Participants() {
         title="Participants"
         subtitle="Approve new sign-ups, manage team accounts, see who holds what and control sign-in access."
         actions={
-          <Button size="md" onClick={() => setFormState({ participant: null })}>
-            <UserPlus className="h-4 w-4" aria-hidden="true" /> Add participant
-          </Button>
+          canEntry ? (
+            <Button size="md" onClick={() => setFormState({ participant: null })}>
+              <UserPlus className="h-4 w-4" aria-hidden="true" /> Add participant
+            </Button>
+          ) : null
         }
       />
 
@@ -705,7 +974,7 @@ export default function Participants() {
           <SearchInput value={search} onChange={setSearch} placeholder="Search name, email, roll number, event…" />
           <Select aria-label="Filter by event" value={eventFilter} onChange={(e) => setEventFilter(e.target.value)}>
             <option value="all">All events</option>
-            {EVENT_NAMES.map((name) => (
+            {eventOptions.map((name) => (
               <option key={name} value={name}>{name}</option>
             ))}
           </Select>
@@ -737,9 +1006,11 @@ export default function Participants() {
             title="No participants found"
             description={search || statusFilter !== 'all' || eventFilter !== 'all' ? 'Try a different search term, event or account filter.' : 'Add your first team member to start allocating equipment.'}
             action={
-              <Button size="md" onClick={() => setFormState({ participant: null })}>
-                <UserPlus className="h-4 w-4" aria-hidden="true" /> Add participant
-              </Button>
+              canEntry ? (
+                <Button size="md" onClick={() => setFormState({ participant: null })}>
+                  <UserPlus className="h-4 w-4" aria-hidden="true" /> Add participant
+                </Button>
+              ) : null
             }
           />
         </Card>
@@ -803,12 +1074,19 @@ export default function Participants() {
                           <div className="flex items-center justify-end gap-1.5">
                             {isPending ? (
                               <>
-                                <Button variant="dangerSoft" size="sm" onClick={() => setRejectTarget(p)}>
-                                  Decline
+                                <Button variant="secondary" size="sm" onClick={() => setDetailId(p.id)}>
+                                  View
                                 </Button>
-                                <Button variant="teal" size="sm" onClick={() => handleApprove(p)}>
-                                  Approve
-                                </Button>
+                                {canEntry && (
+                                  <>
+                                    <Button variant="dangerSoft" size="sm" onClick={() => setRejectTarget(p)}>
+                                      Decline
+                                    </Button>
+                                    <Button variant="teal" size="sm" onClick={() => handleApprove(p)}>
+                                      Approve
+                                    </Button>
+                                  </>
+                                )}
                               </>
                             ) : isUnverified ? (
                               <Button variant="secondary" size="sm" onClick={() => setDetailId(p.id)}>
@@ -819,13 +1097,15 @@ export default function Participants() {
                                 <Button variant="secondary" size="sm" onClick={() => setDetailId(p.id)}>
                                   View
                                 </Button>
-                                <Button
-                                  variant={p.active && !isRejected ? 'ghost' : 'outline'}
-                                  size="sm"
-                                  onClick={() => setToggleTarget(p)}
-                                >
-                                  {p.active && !isRejected ? 'Deactivate' : 'Activate'}
-                                </Button>
+                                {canFull && (
+                                  <Button
+                                    variant={p.active && !isRejected ? 'ghost' : 'outline'}
+                                    size="sm"
+                                    onClick={() => setToggleTarget(p)}
+                                  >
+                                    {p.active && !isRejected ? 'Deactivate' : 'Activate'}
+                                  </Button>
+                                )}
                               </>
                             )}
                           </div>
@@ -891,12 +1171,19 @@ export default function Participants() {
                   <div className="mt-3 flex gap-2">
                     {isPending ? (
                       <>
-                        <Button variant="dangerSoft" size="md" className="flex-1" onClick={() => setRejectTarget(p)}>
-                          Decline
+                        <Button variant="secondary" size="md" className="flex-1" onClick={() => setDetailId(p.id)}>
+                          View
                         </Button>
-                        <Button variant="teal" size="md" className="flex-1" onClick={() => handleApprove(p)}>
-                          Approve
-                        </Button>
+                        {canEntry && (
+                          <>
+                            <Button variant="dangerSoft" size="md" className="flex-1" onClick={() => setRejectTarget(p)}>
+                              Decline
+                            </Button>
+                            <Button variant="teal" size="md" className="flex-1" onClick={() => handleApprove(p)}>
+                              Approve
+                            </Button>
+                          </>
+                        )}
                       </>
                     ) : isUnverified ? (
                       <Button variant="secondary" size="md" className="flex-1" onClick={() => setDetailId(p.id)}>
@@ -907,9 +1194,11 @@ export default function Participants() {
                         <Button variant="secondary" size="md" className="flex-1" onClick={() => setDetailId(p.id)}>
                           View details
                         </Button>
-                        <Button variant={p.active && !isRejected ? 'ghost' : 'outline'} size="md" className="flex-1" onClick={() => setToggleTarget(p)}>
-                          {p.active && !isRejected ? 'Deactivate' : 'Activate'}
-                        </Button>
+                        {canFull && (
+                          <Button variant={p.active && !isRejected ? 'ghost' : 'outline'} size="md" className="flex-1" onClick={() => setToggleTarget(p)}>
+                            {p.active && !isRejected ? 'Deactivate' : 'Activate'}
+                          </Button>
+                        )}
                       </>
                     )}
                   </div>
@@ -929,12 +1218,17 @@ export default function Participants() {
           onToggleActive={(p) => setToggleTarget(p)}
           onApprove={(p) => handleApprove(p)}
           onReject={(p) => setRejectTarget(p)}
+          onManageAccess={(p) => setAccessTarget(p)}
           toggling={toggling}
         />
       )}
 
       {formState && (
         <ParticipantFormModal participant={formState.participant} onClose={() => setFormState(null)} />
+      )}
+
+      {accessTarget && (
+        <StaffAccessModal participant={accessTarget} onClose={() => setAccessTarget(null)} />
       )}
 
       {rejectTarget && (

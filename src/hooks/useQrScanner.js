@@ -216,19 +216,53 @@ export function useQrScanner({ onDetected } = {}) {
         }
         setStatus('running');
 
+        // Prefer the browser's native barcode detector (hardware accelerated).
+        // Fall back to the JS decoder on a small frame, which scans much faster.
+        let detector = null;
+        try {
+          if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+            const formats = window.BarcodeDetector.getSupportedFormats
+              ? await window.BarcodeDetector.getSupportedFormats()
+              : null;
+            if (!formats || formats.includes('qr_code')) {
+              detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+            }
+          }
+        } catch {
+          detector = null;
+        }
+        if (cancelled()) return;
+
         const canvas = canvasRef.current || document.createElement('canvas');
         canvasRef.current = canvas;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         let lastScan = 0;
+        let busy = false;
 
         timerRef.current = setInterval(() => {
-          if (attemptRef.current !== attempt) return;
+          if (attemptRef.current !== attempt || busy) return;
           const v = videoRef.current;
           if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
           const now = performance.now();
-          if (now - lastScan < 180) return;
+          if (now - lastScan < 45) return;
           lastScan = now;
-          const scale = Math.min(1, 640 / v.videoWidth);
+
+          if (detector) {
+            busy = true;
+            detector
+              .detect(v)
+              .then((codes) => {
+                const value = codes && codes[0] && codes[0].rawValue;
+                if (value && attemptRef.current === attempt) onDetectedRef.current?.(value);
+              })
+              .catch(() => {})
+              .finally(() => {
+                busy = false;
+              });
+            return;
+          }
+
+          const scale = Math.min(1, 480 / v.videoWidth);
           const w = Math.max(1, Math.round(v.videoWidth * scale));
           const h = Math.max(1, Math.round(v.videoHeight * scale));
           if (canvas.width !== w || canvas.height !== h) {
@@ -238,12 +272,12 @@ export function useQrScanner({ onDetected } = {}) {
           try {
             ctx.drawImage(v, 0, 0, w, h);
             const frame = ctx.getImageData(0, 0, w, h);
-            const code = jsQR(frame.data, w, h, { inversionAttempts: 'attemptBoth' });
+            const code = jsQR(frame.data, w, h, { inversionAttempts: 'dontInvert' });
             if (code?.data) onDetectedRef.current?.(code.data);
           } catch {
             /* skip frame if it cannot be sampled */
           }
-        }, 130);
+        }, 48);
       } catch (err) {
         if (cancelled()) return;
         const name = err?.name || '';
