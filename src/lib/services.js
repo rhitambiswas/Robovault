@@ -1,8 +1,37 @@
 import { getState, mutate } from './store';
 import { allocationStatus, activeAllocationsFor } from './metrics';
 import { fsDelete, fsSet, fsSetSettings, fsUpdate } from './firestoreSync';
+import {
+  generateUniqueSalt,
+  memberCardSalt,
+  memberSealId,
+  sealId,
+  signItem,
+  signMemberCard,
+} from './qr';
 import { uid } from './utils';
 import { DEMO_PASSWORD } from './seed';
+
+/** Collect all QR salts ever issued in memory to guarantee lifetime uniqueness. */
+function collectIssuedSalts(state) {
+  const used = new Set();
+  (state.inventory || []).forEach((i) => i.qrSalt && used.add(i.qrSalt));
+  (state.deletedItems || []).forEach((d) => d.qrSalt && used.add(d.qrSalt));
+  (state.users || []).forEach((u) => u.idCardSalt && used.add(u.idCardSalt));
+  (state.canceledIdCards || []).forEach((c) => c.salt && used.add(c.salt));
+  (state.qrRegistry || []).forEach((r) => r.salt && used.add(r.salt));
+  return used;
+}
+
+function addQrRegistryEntry(state, entry) {
+  const record = {
+    id: uid('qrr'),
+    issuedAt: nowIso(),
+    ...entry,
+  };
+  fsSet('qrRegistry', record.id, record);
+  return [record, ...(state.qrRegistry || [])];
+}
 
 /**
  * Service layer. Every function validates input, updates local reactive state
@@ -105,9 +134,12 @@ export function createItem(input, actor) {
   const minStock = Math.max(0, Math.floor(Number(input.minStock) || 0));
   let created = null;
   mutate((s) => {
+    const usedSalts = collectIssuedSalts(s);
+    const qrSalt = generateUniqueSalt('salt', usedSalts);
+    const itemCode = nextItemCode(s);
     created = {
       id: uid('itm'),
-      itemCode: nextItemCode(s),
+      itemCode,
       name,
       category,
       trackingType,
@@ -118,14 +150,23 @@ export function createItem(input, actor) {
       condition: input.condition || 'new',
       unit: String(input.unit || '').trim() || (trackingType === 'individual' ? 'unit' : 'pcs'),
       description: String(input.description || '').trim(),
-      qrSalt: uid('salt'),
+      qrSalt,
       archived: false,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
+    const qrRegistry = addQrRegistryEntry(s, {
+      type: 'item',
+      targetId: created.id,
+      itemCode,
+      salt: qrSalt,
+      signature: signItem(created),
+      sealId: sealId(created),
+    });
     return {
       ...s,
       inventory: [created, ...s.inventory],
+      qrRegistry,
       logs: addLog(s, {
         type: 'inventory',
         action: 'Item added',
@@ -255,11 +296,20 @@ export function reissueItemQr(itemId, actor) {
   const state = getState();
   const item = state.inventory.find((i) => i.id === itemId);
   if (!item) return { ok: false, error: 'Item not found.' };
-  const updated = { ...item, qrSalt: uid('salt'), updatedAt: nowIso() };
+  const qrSalt = generateUniqueSalt('salt', collectIssuedSalts(state));
+  const updated = { ...item, qrSalt, updatedAt: nowIso() };
   fsSet('inventory', itemId, updated);
   mutate((s) => ({
     ...s,
     inventory: s.inventory.map((it) => (it.id === itemId ? updated : it)),
+    qrRegistry: addQrRegistryEntry(s, {
+      type: 'item',
+      targetId: updated.id,
+      itemCode: updated.itemCode,
+      salt: qrSalt,
+      signature: signItem(updated),
+      sealId: sealId(updated),
+    }),
     logs: addLog(s, {
       type: 'inventory',
       action: 'QR label reissued',
@@ -296,10 +346,25 @@ export function deleteItem(itemId, confirmation = {}, actor) {
   if (typed !== item.name) {
     return { ok: false, error: 'The typed name does not match the item name exactly. Nothing was deleted.' };
   }
+  const deletedAt = nowIso();
+  const tombstone = {
+    id: uid('del'),
+    itemId: item.id,
+    itemCode: item.itemCode || '',
+    itemName: item.name,
+    category: item.category || '',
+    qrSalt: item.qrSalt || '',
+    signature: signItem(item),
+    sealId: sealId(item),
+    deletedAt,
+    deletedBy: actorName(actor),
+  };
+  fsSet('deletedItems', tombstone.id, tombstone);
   fsDelete('inventory', itemId);
   mutate((s) => ({
     ...s,
     inventory: s.inventory.filter((it) => it.id !== itemId),
+    deletedItems: [tombstone, ...(s.deletedItems || [])],
     logs: addLog(s, {
       type: 'inventory',
       action: 'Item deleted',
@@ -307,7 +372,7 @@ export function deleteItem(itemId, confirmation = {}, actor) {
       actorName: actorName(actor),
     }),
   }));
-  return { ok: true, item };
+  return { ok: true, item, tombstone };
 }
 
 // ------------------------------------------------------------ allocations
@@ -789,6 +854,198 @@ export function updateParticipant(userId, patch, actor) {
   return { ok: true };
 }
 
+// ------------------------------------------------------- ID cards & photos
+const ID_CARD_IMAGE_RE = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
+const MAX_ID_CARD_IMAGE_LENGTH = 520000;
+const MAX_TERMS_LINES = 6;
+const MAX_TERM_LENGTH = 200;
+
+/** Save or clear a participant's ID card photo (compressed data URL). */
+export function updateParticipantPhoto(userId, photo, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can update ID card photos.' };
+  const state = getState();
+  const user = state.users.find((u) => u.id === userId && u.role === 'participant');
+  if (!user) return { ok: false, error: 'Participant not found.' };
+  const clean = String(photo || '').trim();
+  if (clean) {
+    if (!ID_CARD_IMAGE_RE.test(clean)) {
+      return { ok: false, error: 'That photo format is not supported. Choose a JPG, PNG or WebP image.' };
+    }
+    if (clean.length > MAX_ID_CARD_IMAGE_LENGTH) {
+      return { ok: false, error: 'That photo is too large for the card. Choose a smaller image.' };
+    }
+  }
+  const patch = { photo: clean, updatedAt: nowIso() };
+  fsUpdate('users', userId, patch);
+  mutate((s) => ({
+    ...s,
+    users: s.users.map((u) => (u.id === userId ? { ...u, ...patch } : u)),
+    logs: addLog(s, {
+      type: 'participant',
+      action: clean ? 'Member photo updated' : 'Member photo removed',
+      detail: clean
+        ? `${user.name}'s photo was updated for their ID card.`
+        : `${user.name}'s ID card photo was removed.`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true };
+}
+
+/**
+ * Rotate a member's card secret. Every ID card printed before the reissue
+ * stops verifying immediately and a fresh signed QR is generated.
+ */
+export function reissueParticipantIdCard(userId, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can reissue ID cards.' };
+  const state = getState();
+  const user = state.users.find((u) => u.id === userId && u.role === 'participant');
+  if (!user) return { ok: false, error: 'Participant not found.' };
+  const timestamp = nowIso();
+
+  // Archive the previous card so scanning it shows "ID card canceled" + date.
+  const canceledRecord = {
+    id: uid('cid'),
+    userId: user.id,
+    memberName: user.name,
+    rollNo: user.rollNo || '',
+    salt: memberCardSalt(user),
+    signature: signMemberCard(user),
+    sealId: memberSealId(user),
+    canceledAt: timestamp,
+    canceledBy: actorName(actor),
+    reason: 'Reissued / replaced with a new ID card',
+  };
+  fsSet('canceledIdCards', canceledRecord.id, canceledRecord);
+
+  const newSalt = generateUniqueSalt('card', collectIssuedSalts(state));
+  const patch = {
+    idCardSalt: newSalt,
+    idCardIssuedAt: timestamp,
+    idCardIssuedBy: actorName(actor),
+    idCardCanceledAt: '',
+    idCardCanceledBy: '',
+    idCardCancelReason: '',
+    updatedAt: timestamp,
+  };
+  const nextUser = { ...user, ...patch };
+  fsUpdate('users', userId, patch);
+  mutate((s) => ({
+    ...s,
+    users: s.users.map((u) => (u.id === userId ? nextUser : u)),
+    canceledIdCards: [canceledRecord, ...(s.canceledIdCards || [])],
+    qrRegistry: addQrRegistryEntry(s, {
+      type: 'member',
+      targetId: user.id,
+      rollNo: user.rollNo || '',
+      salt: newSalt,
+      signature: signMemberCard(nextUser),
+      sealId: memberSealId(nextUser),
+    }),
+    logs: addLog(s, {
+      type: 'participant',
+      action: 'ID card reissued',
+      detail: `${user.name}'s ID card QR was reissued. Cards printed earlier are canceled and show the cancel date.`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true };
+}
+
+/**
+ * Explicitly cancel/revoke a member's current ID card without immediately issuing a new one.
+ * Scanning the canceled card displays "ID card is canceled" along with the cancel date.
+ */
+export function cancelParticipantIdCard(userId, actor, reason = 'Canceled by administrator') {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can cancel ID cards.' };
+  const state = getState();
+  const user = state.users.find((u) => u.id === userId && u.role === 'participant');
+  if (!user) return { ok: false, error: 'Participant not found.' };
+  const timestamp = nowIso();
+  const cleanReason = String(reason || '').trim() || 'Canceled by administrator';
+
+  const canceledRecord = {
+    id: uid('cid'),
+    userId: user.id,
+    memberName: user.name,
+    rollNo: user.rollNo || '',
+    salt: memberCardSalt(user),
+    signature: signMemberCard(user),
+    sealId: memberSealId(user),
+    canceledAt: timestamp,
+    canceledBy: actorName(actor),
+    reason: cleanReason,
+  };
+  fsSet('canceledIdCards', canceledRecord.id, canceledRecord);
+
+  const patch = {
+    idCardCanceledAt: timestamp,
+    idCardCanceledBy: actorName(actor),
+    idCardCancelReason: cleanReason,
+    updatedAt: timestamp,
+  };
+  fsUpdate('users', userId, patch);
+  mutate((s) => ({
+    ...s,
+    users: s.users.map((u) => (u.id === userId ? { ...u, ...patch } : u)),
+    canceledIdCards: [canceledRecord, ...(s.canceledIdCards || [])],
+    logs: addLog(s, {
+      type: 'participant',
+      action: 'ID card canceled',
+      detail: `${user.name}'s ID card was canceled by ${actorName(actor)}. Reason: ${cleanReason}.`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true, canceledRecord };
+}
+
+/** Save the team logo and/or back-of-card terms used by ID card printing. */
+export function updateIdCardDesign(patch = {}, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can change the ID card design.' };
+  const state = getState();
+  const next = {};
+  if (patch.teamLogo !== undefined) {
+    const logo = String(patch.teamLogo || '').trim();
+    if (logo) {
+      if (!ID_CARD_IMAGE_RE.test(logo)) {
+        return { ok: false, error: 'That logo format is not supported. Choose a JPG, PNG or WebP image.' };
+      }
+      if (logo.length > MAX_ID_CARD_IMAGE_LENGTH) {
+        return { ok: false, error: 'That logo is too large. Choose a smaller image.' };
+      }
+    }
+    next.teamLogo = logo;
+  }
+  if (patch.idCardTerms !== undefined) {
+    const lines = String(patch.idCardTerms || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return { ok: false, error: 'Add at least one term, or reset the default conditions.' };
+    if (lines.length > MAX_TERMS_LINES) {
+      return { ok: false, error: `Keep the terms to ${MAX_TERMS_LINES} conditions or fewer.` };
+    }
+    if (lines.some((line) => line.length > MAX_TERM_LENGTH)) {
+      return { ok: false, error: `Each condition must be ${MAX_TERM_LENGTH} characters or fewer.` };
+    }
+    next.idCardTerms = lines.join('\n');
+  }
+  if (Object.keys(next).length === 0) return { ok: false, error: 'Nothing to save.' };
+  const nextSettings = { ...state.settings, ...next };
+  fsSetSettings(nextSettings);
+  mutate((s) => ({
+    ...s,
+    settings: nextSettings,
+    logs: addLog(s, {
+      type: 'system',
+      action: 'ID card design updated',
+      detail: 'Team logo or card terms were updated for member ID cards.',
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true };
+}
+
 export function approveParticipant(userId, actor) {
   if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can approve participants.' };
   const state = getState();
@@ -1018,6 +1275,292 @@ export function markAllNotificationsRead(user) {
     ...s,
     notifications: s.notifications.map((n) => (n.audience === audience ? { ...n, read: true } : n)),
   }));
+}
+
+// ------------------------------------------------------------- carry lists
+export function createCarryList(input, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can create carry lists.' };
+  const event = String(input.event || '').trim();
+  const collegeName = String(input.collegeName || '').trim();
+  const collegeLocation = String(input.collegeLocation || '').trim();
+  if (!event) return { ok: false, error: 'Select the event for this carry list.' };
+  if (collegeName.length < 2) return { ok: false, error: 'Enter the college or venue name.' };
+  if (collegeLocation.length < 2) return { ok: false, error: 'Enter the college location.' };
+
+  const title = String(input.title || '').trim() || `${event} — ${collegeName}`;
+  const state = getState();
+  const initialItems = Array.isArray(input.items)
+    ? input.items
+      .map((entry) => {
+        const item = state.inventory.find((it) => it.id === entry.itemId);
+        if (!item || item.archived) return null;
+        const qty = Math.max(1, Math.floor(Number(entry.quantity) || 1));
+        return {
+          itemId: item.id,
+          itemCode: item.itemCode || '',
+          itemName: item.name,
+          unit: item.unit || 'pcs',
+          quantity: qty,
+          packedQty: 0,
+          packedUnits: [],
+          packedAt: null,
+          packedBy: '',
+        };
+      })
+      .filter(Boolean)
+    : [];
+
+  const timestamp = nowIso();
+  const created = {
+    id: uid('cry'),
+    title,
+    event,
+    collegeName,
+    collegeLocation,
+    eventDate: input.eventDate ? new Date(input.eventDate).toISOString() : '',
+    status: 'packing',
+    notes: String(input.notes || '').trim(),
+    items: initialItems,
+    createdBy: actorName(actor),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+
+  fsSet('carryLists', created.id, created);
+  mutate((s) => ({
+    ...s,
+    carryLists: [created, ...(s.carryLists || [])],
+    logs: addLog(s, {
+      type: 'inventory',
+      action: 'Carry list created',
+      detail: `${title} for ${event} at ${collegeName} (${collegeLocation}) with ${initialItems.length} item(s).`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true, list: created };
+}
+
+export function updateCarryList(listId, patch, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can edit carry lists.' };
+  const state = getState();
+  const existing = (state.carryLists || []).find((l) => l.id === listId);
+  if (!existing) return { ok: false, error: 'Carry list not found.' };
+
+  const event = String(patch.event ?? existing.event).trim();
+  const collegeName = String(patch.collegeName ?? existing.collegeName).trim();
+  const collegeLocation = String(patch.collegeLocation ?? existing.collegeLocation).trim();
+  if (!event) return { ok: false, error: 'Event is required.' };
+  if (collegeName.length < 2) return { ok: false, error: 'College name is required.' };
+  if (collegeLocation.length < 2) return { ok: false, error: 'College location is required.' };
+
+  const updated = {
+    ...existing,
+    title: String(patch.title ?? existing.title).trim() || `${event} — ${collegeName}`,
+    event,
+    collegeName,
+    collegeLocation,
+    eventDate:
+      patch.eventDate === undefined
+        ? existing.eventDate
+        : patch.eventDate
+          ? new Date(patch.eventDate).toISOString()
+          : '',
+    notes: String(patch.notes ?? existing.notes).trim(),
+    status: patch.status ?? existing.status,
+    updatedAt: nowIso(),
+  };
+
+  fsSet('carryLists', listId, updated);
+  mutate((s) => ({
+    ...s,
+    carryLists: (s.carryLists || []).map((l) => (l.id === listId ? updated : l)),
+    logs: addLog(s, {
+      type: 'inventory',
+      action: 'Carry list updated',
+      detail: `${updated.title} (${updated.collegeName}, ${updated.collegeLocation}) updated.`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true, list: updated };
+}
+
+export function deleteCarryList(listId, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can delete carry lists.' };
+  const state = getState();
+  const existing = (state.carryLists || []).find((l) => l.id === listId);
+  if (!existing) return { ok: false, error: 'Carry list not found.' };
+  fsDelete('carryLists', listId);
+  mutate((s) => ({
+    ...s,
+    carryLists: (s.carryLists || []).filter((l) => l.id !== listId),
+    logs: addLog(s, {
+      type: 'inventory',
+      action: 'Carry list deleted',
+      detail: `${existing.title} (${existing.event}) was deleted.`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true };
+}
+
+export function addCarryItem(listId, { itemId, quantity = 1 }, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can modify carry lists.' };
+  const state = getState();
+  const list = (state.carryLists || []).find((l) => l.id === listId);
+  if (!list) return { ok: false, error: 'Carry list not found.' };
+  const item = state.inventory.find((i) => i.id === itemId);
+  if (!item || item.archived) return { ok: false, error: 'Item is not available in active inventory.' };
+
+  const qty = Math.max(1, Math.floor(Number(quantity) || 1));
+  const already = (list.items || []).find((e) => e.itemId === itemId);
+  const nextItems = already
+    ? list.items.map((e) => (e.itemId === itemId ? { ...e, quantity: e.quantity + qty } : e))
+    : [
+      ...(list.items || []),
+      {
+        itemId: item.id,
+        itemCode: item.itemCode || '',
+        itemName: item.name,
+        unit: item.unit || 'pcs',
+        quantity: qty,
+        packedQty: 0,
+        packedUnits: [],
+        packedAt: null,
+        packedBy: '',
+      },
+    ];
+
+  const updated = { ...list, items: nextItems, updatedAt: nowIso() };
+  fsSet('carryLists', listId, updated);
+  mutate((s) => ({
+    ...s,
+    carryLists: (s.carryLists || []).map((l) => (l.id === listId ? updated : l)),
+    logs: addLog(s, {
+      type: 'inventory',
+      action: 'Item added to carry list',
+      detail: `${qty} × ${item.name} added to ${list.title}.`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true, list: updated };
+}
+
+export function updateCarryItemQty(listId, itemId, quantity, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can modify carry lists.' };
+  const state = getState();
+  const list = (state.carryLists || []).find((l) => l.id === listId);
+  if (!list) return { ok: false, error: 'Carry list not found.' };
+  const qty = Math.max(1, Math.floor(Number(quantity) || 1));
+  const nextItems = (list.items || []).map((e) =>
+    e.itemId === itemId
+      ? { ...e, quantity: qty, packedQty: Math.min(e.packedQty || 0, qty) }
+      : e,
+  );
+  const updated = { ...list, items: nextItems, updatedAt: nowIso() };
+  fsSet('carryLists', listId, updated);
+  mutate((s) => ({
+    ...s,
+    carryLists: (s.carryLists || []).map((l) => (l.id === listId ? updated : l)),
+  }));
+  return { ok: true, list: updated };
+}
+
+export function removeCarryItem(listId, itemId, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can modify carry lists.' };
+  const state = getState();
+  const list = (state.carryLists || []).find((l) => l.id === listId);
+  if (!list) return { ok: false, error: 'Carry list not found.' };
+  const nextItems = (list.items || []).filter((e) => e.itemId !== itemId);
+  const updated = { ...list, items: nextItems, updatedAt: nowIso() };
+  fsSet('carryLists', listId, updated);
+  mutate((s) => ({
+    ...s,
+    carryLists: (s.carryLists || []).map((l) => (l.id === listId ? updated : l)),
+  }));
+  return { ok: true, list: updated };
+}
+
+/**
+ * Mark an item (or unit sticker) on a carry list as packed.
+ * Handles unit-wise v3 QR stickers without double counting the same unit.
+ */
+export function packCarryItem(listId, itemId, { quantity = 1, unitCode = null, setExact = false } = {}, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can update packing status.' };
+  const state = getState();
+  const list = (state.carryLists || []).find((l) => l.id === listId);
+  if (!list) return { ok: false, error: 'Carry list not found.' };
+  const entry = (list.items || []).find((e) => e.itemId === itemId);
+  if (!entry) return { ok: false, notInList: true, error: 'This item is not in the selected carry list.' };
+
+  const currentPacked = Number(entry.packedQty) || 0;
+  const currentUnits = Array.isArray(entry.packedUnits) ? entry.packedUnits : [];
+
+  if (unitCode && currentUnits.includes(unitCode)) {
+    return { ok: true, duplicateUnit: true, entry, list };
+  }
+  if (!setExact && currentPacked >= entry.quantity) {
+    return { ok: true, alreadyPacked: true, entry, list };
+  }
+
+  const nextPacked = setExact
+    ? Math.max(0, Math.min(entry.quantity, Math.floor(Number(quantity) || 0)))
+    : Math.min(entry.quantity, currentPacked + Math.max(1, Math.floor(Number(quantity) || 1)));
+
+  const nextUnits = unitCode ? [...currentUnits, unitCode] : currentUnits;
+  const timestamp = nowIso();
+  const nextEntry = {
+    ...entry,
+    packedQty: nextPacked,
+    packedUnits: nextUnits,
+    packedAt: nextPacked > 0 ? timestamp : null,
+    packedBy: nextPacked > 0 ? actorName(actor) : '',
+  };
+
+  const nextItems = list.items.map((e) => (e.itemId === itemId ? nextEntry : e));
+  const allPacked = nextItems.length > 0 && nextItems.every((e) => (Number(e.packedQty) || 0) >= e.quantity);
+  const nextStatus = list.status === 'dispatched' ? 'dispatched' : allPacked ? 'ready' : 'packing';
+  const updated = { ...list, items: nextItems, status: nextStatus, updatedAt: timestamp };
+
+  fsSet('carryLists', listId, updated);
+  mutate((s) => ({
+    ...s,
+    carryLists: (s.carryLists || []).map((l) => (l.id === listId ? updated : l)),
+    logs: addLog(s, {
+      type: 'inventory',
+      action: nextPacked >= entry.quantity ? 'Carry item packed' : 'Carry packing updated',
+      detail: `${entry.itemName}${unitCode ? ` (${unitCode})` : ''} packed for ${list.title} (${nextPacked}/${entry.quantity}).`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true, entry: nextEntry, list: updated, allPacked };
+}
+
+export function unpackCarryItem(listId, itemId, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can update packing status.' };
+  const state = getState();
+  const list = (state.carryLists || []).find((l) => l.id === listId);
+  if (!list) return { ok: false, error: 'Carry list not found.' };
+  const entry = (list.items || []).find((e) => e.itemId === itemId);
+  if (!entry) return { ok: false, error: 'Item not found in carry list.' };
+
+  const nextItems = list.items.map((e) =>
+    e.itemId === itemId
+      ? { ...e, packedQty: 0, packedUnits: [], packedAt: null, packedBy: '' }
+      : e,
+  );
+  const updated = {
+    ...list,
+    items: nextItems,
+    status: list.status === 'dispatched' ? 'dispatched' : 'packing',
+    updatedAt: nowIso(),
+  };
+
+  fsSet('carryLists', listId, updated);
+  mutate((s) => ({
+    ...s,
+    carryLists: (s.carryLists || []).map((l) => (l.id === listId ? updated : l)),
+  }));
+  return { ok: true, list: updated };
 }
 
 // ---------------------------------------------------------------- settings

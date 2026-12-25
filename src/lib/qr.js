@@ -104,12 +104,37 @@ export function labelMeta(item, unit = null) {
 }
 
 /**
- * Verify a scanned QR string. Returns { ok, itemId, item, sealId, recoveryKey,
- * unit, reason }. The signature is recomputed from the stored item, so edited,
- * forged or revoked (reissued) labels are rejected. Both the shared v2 label
- * and unit-wise v3 labels (one per bulk unit) are accepted.
+ * Generate a cryptographically strong, lifetime-unique salt token so no two
+ * QR codes ever collide across item creations, deletions or card reissues.
  */
-export function verifyQrPayload(text, findItemById) {
+export function generateUniqueSalt(prefix = 'qr', existingSalts = new Set()) {
+  const randomPart = () => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID().replace(/-/g, '');
+    }
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const buf = new Uint8Array(16);
+      crypto.getRandomValues(buf);
+      return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}_${Math.random().toString(36).slice(2, 12)}`;
+  };
+  let candidate = `${prefix}_${randomPart()}`;
+  let attempts = 0;
+  while (existingSalts.has(candidate) && attempts < 25) {
+    candidate = `${prefix}_${randomPart()}`;
+    attempts += 1;
+  }
+  return candidate;
+}
+
+/**
+ * Verify a scanned QR string. Returns { ok, itemId, item, sealId, recoveryKey,
+ * unit, reason }. When `options.deletedItems` is passed, scanning a deleted
+ * item's QR returns { ok: false, status: 'deleted_item', deletedAt, deletedBy,
+ * itemName, itemCode, reason }.
+ */
+export function verifyQrPayload(text, findItemById, options = {}) {
   const raw = String(text || '').trim();
   if (!raw) return { ok: false, reason: 'Empty QR code.' };
   const parts = raw.split('|');
@@ -139,8 +164,30 @@ export function verifyQrPayload(text, findItemById) {
     unit = unitNumber;
     signature = parts[5];
   }
+
+  const deletedItems = Array.isArray(options?.deletedItems) ? options.deletedItems : [];
   const item = findItemById(itemId);
-  if (!item) return { ok: false, reason: 'The item in this QR code no longer exists.' };
+  if (!item) {
+    const tomb = deletedItems.find(
+      (d) =>
+        d.itemId === itemId ||
+        (d.signature && d.signature === signature) ||
+        (d.itemCode && d.itemCode === itemCode && d.qrSalt && signItem({ id: d.itemId, itemCode: d.itemCode, qrSalt: d.qrSalt }, unit) === signature),
+    );
+    if (tomb) {
+      return {
+        ok: false,
+        status: 'deleted_item',
+        itemId: tomb.itemId,
+        itemCode: tomb.itemCode || itemCode,
+        itemName: tomb.itemName || 'Deleted item',
+        deletedAt: tomb.deletedAt || null,
+        deletedBy: tomb.deletedBy || '',
+        reason: `${tomb.itemName || 'This item'} (${tomb.itemCode || itemCode}) was removed from inventory.`,
+      };
+    }
+    return { ok: false, reason: 'The item in this QR code no longer exists.' };
+  }
   if ((item.itemCode || '') !== itemCode) {
     return {
       ok: false,
@@ -228,6 +275,188 @@ export function manualLookup(input, state) {
 
 export function resolveManualCode(input, state) {
   return manualLookup(input, state)?.item || null;
+}
+
+/* ------------------------------------------------------- member ID card QR */
+
+const MEMBER_SALT_FALLBACK = 'base';
+
+/** Effective secret salt for a member's ID card QR (rotates on reissue). */
+export function memberCardSalt(user) {
+  return String(user?.idCardSalt || MEMBER_SALT_FALLBACK);
+}
+
+/** Stable identity of the member QR payload; changes when the card is reissued. */
+export function memberCardQrKey(user) {
+  return `${user?.id || ''}:${user?.rollNo || ''}:${memberCardSalt(user)}`;
+}
+
+/**
+ * Signature bound to the member's id, printed member ID and card salt.
+ * Reissuing an ID card rotates idCardSalt, which invalidates every card
+ * printed before the reissue.
+ */
+export function signMemberCard(user) {
+  const canonical = `m1|${user?.id || ''}|${user?.rollNo || ''}|${memberCardSalt(user)}`;
+  const a = fnv1a(`${DEMO_SECRET}|${canonical}`);
+  const b = fnv1a(`${canonical}|${DEMO_SECRET}`, 0x9e3779b9);
+  return `${a}${b}`;
+}
+
+/** Public seal printed on the back/bottom of the ID card. */
+export function memberSealId(user) {
+  return `MS-${grouped(humanCode(`member-seal|${signMemberCard(user)}`))}`;
+}
+
+/** Backup key printed on the ID card so a damaged QR can still be identified. */
+export function memberBackupKey(user) {
+  const base = `member-recovery|${user?.id || ''}|${memberCardSalt(user)}`;
+  return `MB-${grouped(humanCode(base))}`;
+}
+
+/** Signed QR payload carried on the member's ID card (version M1). */
+export function memberQrPayload(user) {
+  const roll = encodeURIComponent(String(user?.rollNo || ''));
+  return `RVQR|M1|${user?.id || ''}|${roll}|${signMemberCard(user)}`;
+}
+
+export function isMemberQrPayload(text) {
+  return String(text || '').trim().startsWith('RVQR|M1|');
+}
+
+/**
+ * Verify a scanned member ID card QR. Returns { ok, user, userId, backupKey,
+ * sealId, rollNo, reason }. When `options.canceledIdCards` is passed, scanning
+ * a revoked or reissued card returns { ok: false, status: 'canceled_id',
+ * canceledAt, canceledBy, memberName, rollNo, cancelReason, reason }.
+ */
+export function verifyMemberQrPayload(text, findUserById, options = {}) {
+  const raw = String(text || '').trim();
+  if (!raw.startsWith('RVQR|')) return { ok: false, reason: 'This is not a RoboVault QR code.' };
+  const parts = raw.split('|');
+  if (parts[1] !== 'M1') return { ok: false, reason: 'This is not a RoboVault member ID QR code.' };
+  if (parts.length !== 5) {
+    return { ok: false, reason: 'This ID card QR code is incomplete or has been altered.' };
+  }
+  const [, , userId, encodedRoll, signature] = parts;
+  let rollNo = '';
+  try {
+    rollNo = decodeURIComponent(encodedRoll || '');
+  } catch {
+    return { ok: false, reason: 'This ID card QR code is incomplete or has been altered.' };
+  }
+
+  const canceledIdCards = Array.isArray(options?.canceledIdCards) ? options.canceledIdCards : [];
+  const matchCanceled = () =>
+    canceledIdCards.find(
+      (c) =>
+        c.signature === signature ||
+        (c.userId === userId && c.salt && signMemberCard({ id: userId, rollNo: c.rollNo || rollNo, idCardSalt: c.salt }) === signature),
+    );
+
+  const user = findUserById(userId);
+  if (!user) {
+    const canceled = matchCanceled();
+    if (canceled) {
+      return {
+        ok: false,
+        status: 'canceled_id',
+        userId: canceled.userId,
+        memberName: canceled.memberName || 'Member',
+        rollNo: canceled.rollNo || rollNo,
+        canceledAt: canceled.canceledAt || null,
+        canceledBy: canceled.canceledBy || '',
+        cancelReason: canceled.reason || 'ID card canceled',
+        reason: `ID card for ${canceled.memberName || 'this member'} was canceled.`,
+      };
+    }
+    return { ok: false, reason: 'The member in this ID card no longer exists.' };
+  }
+  if (user.role !== 'participant') {
+    return { ok: false, reason: 'This QR code is not a member ID card.' };
+  }
+
+  const canceledEntry = matchCanceled();
+  if (canceledEntry) {
+    return {
+      ok: false,
+      status: 'canceled_id',
+      userId: user.id,
+      memberName: user.name || canceledEntry.memberName,
+      rollNo: user.rollNo || canceledEntry.rollNo || rollNo,
+      canceledAt: canceledEntry.canceledAt || null,
+      canceledBy: canceledEntry.canceledBy || '',
+      cancelReason: canceledEntry.reason || 'Card replaced / canceled',
+      reason: `This ID card for ${user.name} has been canceled.`,
+    };
+  }
+
+  if (user.idCardCanceledAt && signMemberCard(user) === signature) {
+    return {
+      ok: false,
+      status: 'canceled_id',
+      userId: user.id,
+      memberName: user.name,
+      rollNo: user.rollNo || rollNo,
+      canceledAt: user.idCardCanceledAt,
+      canceledBy: user.idCardCanceledBy || '',
+      cancelReason: user.idCardCancelReason || 'Card canceled by administrator',
+      reason: `ID card for ${user.name} has been canceled.`,
+    };
+  }
+
+  if ((user.rollNo || '') !== rollNo) {
+    return {
+      ok: false,
+      reason: 'This ID card does not match the member’s current record. Reissue the card from ID Cards.',
+    };
+  }
+  if (signMemberCard(user) !== signature) {
+    return {
+      ok: false,
+      reason: 'ID card signature verification failed. This card is altered, forged or has been revoked.',
+    };
+  }
+  return {
+    ok: true,
+    user,
+    userId: user.id,
+    backupKey: memberBackupKey(user),
+    sealId: memberSealId(user),
+    rollNo,
+  };
+}
+
+/**
+ * Manual member lookup used when the ID card QR is damaged or the camera is
+ * unavailable. Accepts the printed backup key (MB-XXXX-XXXX), the member ID
+ * / roll number, email address or exact full name.
+ */
+export function manualMemberLookup(input, state) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+  const q = raw.toLowerCase();
+  const norm = normalizeCode(raw);
+  const members = (state?.users || []).filter((u) => u.role === 'participant');
+
+  const direct = members.find(
+    (u) =>
+      (u.rollNo || '').trim().toLowerCase() === q ||
+      (u.email || '').trim().toLowerCase() === q ||
+      (u.name || '').trim().toLowerCase() === q,
+  );
+  if (direct) {
+    const by = (direct.rollNo || '').trim().toLowerCase() === q
+      ? 'member ID'
+      : (direct.email || '').trim().toLowerCase() === q
+        ? 'email'
+        : 'name';
+    return { user: direct, by };
+  }
+
+  const byKey = members.find((u) => keyMatches(memberBackupKey(u), norm));
+  if (byKey) return { user: byKey, by: 'backup key' };
+  return null;
 }
 
 /* ------------------------------------------------------------ sticker markup */

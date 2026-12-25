@@ -35,7 +35,14 @@ import {
 import CameraErrorCard from './CameraErrorCard';
 import { useQrScanner } from '../../hooks/useQrScanner';
 import { allocationStatus } from '../../lib/metrics';
-import { manualLookup, verifyQrPayload } from '../../lib/qr';
+import {
+  isMemberQrPayload,
+  manualLookup,
+  manualMemberLookup,
+  memberBackupKey,
+  verifyMemberQrPayload,
+  verifyQrPayload,
+} from '../../lib/qr';
 import { getState } from '../../lib/store';
 import { recipientOf } from '../../lib/services';
 import { STATUS_META, cn, dueLabel, formatDateShort } from '../../lib/utils';
@@ -178,7 +185,9 @@ export default function AllocationLookup({ state, onManage }) {
 
   // ---- QR scanner state -------------------------------------------------
   // scanResult: { itemId, unit, source: 'qr' | 'manual' }
+  // personScan: { userId, source: 'qr' | 'manual' } when a member ID card is scanned
   const [scanResult, setScanResult] = useState(null);
+  const [personScan, setPersonScan] = useState(null);
   const [scanError, setScanError] = useState('');
   const [manualCode, setManualCode] = useState('');
   const [manualError, setManualError] = useState('');
@@ -204,6 +213,7 @@ export default function AllocationLookup({ state, onManage }) {
     lastInvalidRef.current = { text: '', at: 0 };
     setScanError('');
     setManualError('');
+    setPersonScan(null);
     setSelectedHolder(null);
     setIncludeReturnedForPerson(false);
     setScanResult((prev) => {
@@ -219,23 +229,77 @@ export default function AllocationLookup({ state, onManage }) {
     });
   }, []);
 
+  const showMemberScan = useCallback((member, source) => {
+    lastValidRef.current =
+      source === 'qr' ? `member:${member.id}:${member.idCardSalt || 'base'}` : '';
+    lastInvalidRef.current = { text: '', at: 0 };
+    setScanError('');
+    setManualError('');
+    setScanResult(null);
+    setSelectedHolder(null);
+    setIncludeReturnedForPerson(false);
+    setPersonScan((prev) => {
+      if (prev && prev.userId === member.id && prev.source === source) return prev;
+      return { userId: member.id, source, at: Date.now() };
+    });
+  }, []);
+
   const handleDetected = useCallback(
     (text) => {
       const current = getState();
-      const res = verifyQrPayload(text, (id) => current.inventory.find((i) => i.id === id));
-      if (!res.ok) {
+      const res = verifyQrPayload(
+        text,
+        (id) => current.inventory.find((i) => i.id === id),
+        { deletedItems: current.deletedItems },
+      );
+      if (res.ok) {
+        const identity = `${res.item.id}:${res.unit || 'base'}:${res.item.qrSalt || ''}`;
+        if (lastValidRef.current === identity) return;
+        showScanResult(res.item, res.unit || null, 'qr');
+        return;
+      }
+      if (res.status === 'deleted_item') {
         const now = Date.now();
         const last = lastInvalidRef.current;
         if (last.text === text && now - last.at < 2500) return;
         lastInvalidRef.current = { text, at: now };
-        flashScanError(res.reason);
+        const dText = res.deletedAt ? new Date(res.deletedAt).toLocaleString('en-IN') : 'unknown date';
+        flashScanError(`${res.itemName} (${res.itemCode}) was removed from inventory on ${dText}.`);
         return;
       }
-      const identity = `${res.item.id}:${res.unit || 'base'}:${res.item.qrSalt || ''}`;
-      if (lastValidRef.current === identity) return;
-      showScanResult(res.item, res.unit || null, 'qr');
+      // Member ID cards use a separate signed payload (RVQR|M1|...). Scanning
+      // one opens everything allocated to that member.
+      if (isMemberQrPayload(text)) {
+        const memberRes = verifyMemberQrPayload(
+          text,
+          (id) => current.users.find((u) => u.id === id),
+          { canceledIdCards: current.canceledIdCards },
+        );
+        if (memberRes.ok) {
+          const identity = `member:${memberRes.user.id}:${memberRes.user.idCardSalt || 'base'}`;
+          if (lastValidRef.current === identity) return;
+          showMemberScan(memberRes.user, 'qr');
+          return;
+        }
+        const now = Date.now();
+        const last = lastInvalidRef.current;
+        if (last.text === text && now - last.at < 2500) return;
+        lastInvalidRef.current = { text, at: now };
+        if (memberRes.status === 'canceled_id') {
+          const cText = memberRes.canceledAt ? new Date(memberRes.canceledAt).toLocaleString('en-IN') : 'unknown date';
+          flashScanError(`ID card for ${memberRes.memberName} was canceled on ${cText}.`);
+          return;
+        }
+        flashScanError(memberRes.reason);
+        return;
+      }
+      const now = Date.now();
+      const last = lastInvalidRef.current;
+      if (last.text === text && now - last.at < 2500) return;
+      lastInvalidRef.current = { text, at: now };
+      flashScanError(res.reason);
     },
-    [flashScanError, showScanResult],
+    [flashScanError, showMemberScan, showScanResult],
   );
 
   const {
@@ -291,14 +355,41 @@ export default function AllocationLookup({ state, onManage }) {
     e.preventDefault();
     const value = manualCode.trim();
     if (!value) {
-      setManualError('Enter a backup key, item code, item name or item ID.');
+      setManualError('Enter a backup key, item code, name or member ID.');
       return;
     }
     const current = getState();
-    if (value.toUpperCase().startsWith('RVQR|')) {
-      const res = verifyQrPayload(value, (id) => current.inventory.find((i) => i.id === id));
+    if (value.toUpperCase().startsWith('RVQR|M1|')) {
+      const res = verifyMemberQrPayload(
+        value,
+        (id) => current.users.find((u) => u.id === id),
+        { canceledIdCards: current.canceledIdCards },
+      );
       if (!res.ok) {
-        setManualError(res.reason);
+        const suffix =
+          res.status === 'canceled_id' && res.canceledAt
+            ? ` (Canceled ${new Date(res.canceledAt).toLocaleString('en-IN')})`
+            : '';
+        setManualError(`${res.reason}${suffix}`);
+        return;
+      }
+      setManualCode('');
+      stopCamera();
+      showMemberScan(res.user, 'manual');
+      return;
+    }
+    if (value.toUpperCase().startsWith('RVQR|')) {
+      const res = verifyQrPayload(
+        value,
+        (id) => current.inventory.find((i) => i.id === id),
+        { deletedItems: current.deletedItems },
+      );
+      if (!res.ok) {
+        const suffix =
+          res.status === 'deleted_item' && res.deletedAt
+            ? ` (Deleted ${new Date(res.deletedAt).toLocaleString('en-IN')})`
+            : '';
+        setManualError(`${res.reason}${suffix}`);
         return;
       }
       setManualCode('');
@@ -309,8 +400,15 @@ export default function AllocationLookup({ state, onManage }) {
     }
     const found = manualLookup(value, current);
     if (!found) {
+      const member = manualMemberLookup(value, current);
+      if (member) {
+        setManualCode('');
+        stopCamera();
+        showMemberScan(member.user, 'manual');
+        return;
+      }
       setManualError(
-        `No item matches “${value}”. Check the backup key (like BK-AB12-CD34), item code (like RV-1026) or exact item name.`,
+        `No item or member matches “${value}”. Check a backup key (like BK-AB12-CD34 or MB-AB12-CD34), item code (like RV-1026), member ID or exact name.`,
       );
       return;
     }
@@ -448,6 +546,32 @@ export default function AllocationLookup({ state, onManage }) {
     : null;
   const scannedUnit = scanResult?.unit || null;
 
+  // ---- member ID card scan ---------------------------------------------
+  const scannedPerson = useMemo(
+    () =>
+      personScan
+        ? state.users.find((u) => u.id === personScan.userId && u.role === 'participant') || null
+        : null,
+    [personScan, state.users],
+  );
+
+  const scannedPersonRows = useMemo(() => {
+    if (!scannedPerson) return [];
+    return rows
+      .filter((r) => r.recipient.type === 'participant' && r.participantId === scannedPerson.id)
+      .sort((a, b) => {
+        if (a.active !== b.active) return a.active ? -1 : 1;
+        return new Date(b.allocatedAt) - new Date(a.allocatedAt);
+      });
+  }, [rows, scannedPerson]);
+  const scannedPersonActive = useMemo(
+    () => scannedPersonRows.filter((r) => r.active),
+    [scannedPersonRows],
+  );
+  const scannedPersonActiveUnits = scannedPersonActive.reduce((sum, r) => sum + r.quantity, 0);
+  const scannedPersonReturnedCount = scannedPersonRows.length - scannedPersonActive.length;
+  const scannedPersonShown = includeReturnedForPerson ? scannedPersonRows : scannedPersonActive;
+
   const itemRows = useMemo(
     () => (scannedItem ? rows.filter((r) => r.itemId === scannedItem.id) : []),
     [rows, scannedItem],
@@ -558,15 +682,105 @@ export default function AllocationLookup({ state, onManage }) {
         ? 'Backup key matched'
         : 'Item matched';
 
-  const scanResultPanel = !scanResult ? (
+  const memberScanPanel = !scannedPerson ? (
+    <div className="flex h-full min-h-[240px] flex-col items-center justify-center rounded-2xl border border-dashed border-amber-200 bg-amber-50/50 px-5 py-8 text-center">
+      <AlertTriangle className="h-6 w-6 text-amber-600" aria-hidden="true" />
+      <p className="mt-2 text-sm font-semibold text-navy-900">That member is no longer on the team</p>
+      <p className="mt-1 max-w-sm text-[12.5px] leading-relaxed text-slate-500">
+        The ID card was valid when scanned, but the member record has since been removed. Scan another card
+        or search below.
+      </p>
+    </div>
+  ) : (
+    <div className="min-w-0">
+      <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-50 px-2.5 py-1 text-[11px] font-bold text-teal-700 ring-1 ring-inset ring-teal-600/10">
+        <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+        {personScan?.source === 'qr' ? 'Member QR verified' : 'Member looked up'}
+      </span>
+
+      <div className="mt-3 flex items-start gap-3">
+        {scannedPerson.photo ? (
+          <img
+            src={scannedPerson.photo}
+            alt=""
+            className="h-11 w-11 shrink-0 rounded-full object-cover ring-1 ring-slate-200"
+          />
+        ) : (
+          <Avatar name={scannedPerson.name} size="lg" />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <h3 className="break-words font-display text-[18px] font-extrabold leading-snug tracking-tight text-navy-900">
+              {scannedPerson.name}
+            </h3>
+            <Badge tone="slate">Team member</Badge>
+            {!scannedPerson.active && <Badge tone="amber">Inactive account</Badge>}
+          </div>
+          {[scannedPerson.rollNo, scannedPerson.title, scannedPerson.team, scannedPerson.event]
+            .filter(Boolean)
+            .join(' · ') && (
+            <p className="mt-0.5 break-words text-xs leading-relaxed text-slate-500">
+              {[scannedPerson.rollNo, scannedPerson.title, scannedPerson.team, scannedPerson.event]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          )}
+          <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
+            Backup key{' '}
+            <span className="font-mono font-semibold text-slate-700">{memberBackupKey(scannedPerson)}</span>
+          </p>
+        </div>
+      </div>
+
+      <p className="mt-3 text-[12px] leading-relaxed text-slate-600">
+        <span className="font-semibold text-navy-900">
+          {scannedPersonActive.length} {scannedPersonActive.length === 1 ? 'item' : 'items'}
+        </span>{' '}
+        currently allocated · {scannedPersonActiveUnits} unit{scannedPersonActiveUnits === 1 ? '' : 's'} out
+        {scannedPersonReturnedCount > 0
+          ? ` · ${scannedPersonReturnedCount} returned earlier`
+          : ''}
+      </p>
+
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11.5px] font-semibold uppercase tracking-wide text-slate-500">
+          {includeReturnedForPerson ? 'All allocations' : 'Currently allocated'}
+        </p>
+        {scannedPersonReturnedCount > 0 && (
+          <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-[12px] font-medium text-slate-600">
+            <Checkbox
+              checked={includeReturnedForPerson}
+              onChange={setIncludeReturnedForPerson}
+              aria-label={`Include returned items for ${scannedPerson.name}`}
+            />
+            Include returned ({scannedPersonReturnedCount})
+          </label>
+        )}
+      </div>
+
+      {scannedPersonShown.length === 0 ? (
+        <p className="mt-2 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3.5 py-4 text-center text-[12.5px] leading-relaxed text-slate-500">
+          No items are currently allocated to {scannedPerson.name}.
+        </p>
+      ) : (
+        <ul className="mt-2 space-y-2">
+          {scannedPersonShown.map((row) => (
+            <AllocationLine key={row.id} row={row} showHolder={false} onManage={onManage} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+
+  const scanResultPanel = personScan ? memberScanPanel : !scanResult ? (
     <div className="flex h-full min-h-[240px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 px-5 py-8 text-center">
       <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white text-blue-600 shadow-soft ring-1 ring-slate-200">
         <ScanLine className="h-5 w-5" aria-hidden="true" />
       </span>
-      <p className="mt-3 text-sm font-semibold text-navy-900">No label scanned yet</p>
+      <p className="mt-3 text-sm font-semibold text-navy-900">No label or card scanned yet</p>
       <p className="mt-1 max-w-sm text-[12.5px] leading-relaxed text-slate-500">
-        Hold a RoboVault QR sticker in front of the camera. The person holding that item — and everyone
-        else who has it — appears here. Tap a name to see every item allocated to them.
+        Hold a RoboVault QR sticker in front of the camera to see who is holding that item, or scan a
+        member ID card to open everything that member holds. Tap a name to see all of their items.
       </p>
     </div>
   ) : !scannedItem ? (
@@ -762,11 +976,11 @@ export default function AllocationLookup({ state, onManage }) {
               <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
                 <ScanLine className="h-4 w-4" aria-hidden="true" />
               </span>
-              Scan a sticker to find its holder
+              Scan a sticker or member ID to find a holder
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              Scan any RoboVault QR label to see who is holding that item right now. Tap a name to see
-              every item allocated to that person.
+              Scan a RoboVault QR label to see who is holding that item, or scan a member ID card to open
+              everything that member holds. Tap a name to see all of their allocated items.
             </p>
           </div>
           {camStatus === 'running' && (
@@ -829,8 +1043,8 @@ export default function AllocationLookup({ state, onManage }) {
                   </button>
 
                   <div className="pointer-events-none absolute inset-x-3 bottom-2.5 flex justify-center">
-                    <span className="rounded-full bg-black/50 px-3 py-1 text-[10.5px] font-medium text-white backdrop-blur">
-                      Hold a QR sticker inside the frame
+                    <span className="rounded-full bg-black/50 px-3 py-1 text-center text-[10.5px] font-medium text-white backdrop-blur">
+                      Hold a QR sticker or member ID inside the frame
                     </span>
                   </div>
                 </>
@@ -893,12 +1107,12 @@ export default function AllocationLookup({ state, onManage }) {
                     setManualCode(e.target.value);
                     if (manualError) setManualError('');
                   }}
-                  placeholder="Backup key, item code or item name"
+                  placeholder="Backup key, code, member ID or name"
                   autoComplete="off"
                   className="min-w-0 flex-1"
                 />
                 <Button type="submit" variant="secondary" size="md" className="shrink-0">
-                  Find holder
+                  Look up
                 </Button>
               </div>
               {manualError && (

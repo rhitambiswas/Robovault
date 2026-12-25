@@ -334,6 +334,58 @@ export function buildSeed(now = Date.now()) {
     { id: 'log_08', type: 'auth', action: 'Admin signed in', detail: 'Aarav Kapoor signed in to the admin console.', actorName: 'Aarav Kapoor', createdAt: iso(-0.02) },
   ];
 
+  // ------------------------------------------------------------ carry lists
+  const carryLists = [
+    {
+      id: 'cry_01',
+      title: 'Robo Soccer Finals Kit',
+      event: 'Robo Soccer',
+      collegeName: 'IIT Kharagpur',
+      collegeLocation: 'Kharagpur, West Bengal',
+      eventDate: dateOnly(10),
+      status: 'packing',
+      notes: 'Pack spare wheels, charged LiPo packs in fireproof bag, and controller dongles.',
+      items: [
+        {
+          itemId: 'itm_arduino',
+          itemCode: 'RV-1001',
+          itemName: 'Arduino Uno R3',
+          unit: 'pcs',
+          quantity: 4,
+          packedQty: 4,
+          packedUnits: [],
+          packedAt: iso(-0.2),
+          packedBy: 'Aarav Kapoor',
+        },
+        {
+          itemId: 'itm_lipo3s',
+          itemCode: 'RV-1011',
+          itemName: '3S 2200mAh LiPo Battery',
+          unit: 'pcs',
+          quantity: 3,
+          packedQty: 1,
+          packedUnits: [],
+          packedAt: iso(-0.1),
+          packedBy: 'Aarav Kapoor',
+        },
+        {
+          itemId: 'itm_hcsr04',
+          itemCode: 'RV-1004',
+          itemName: 'HC-SR04 Ultrasonic Sensor',
+          unit: 'pcs',
+          quantity: 4,
+          packedQty: 0,
+          packedUnits: [],
+          packedAt: null,
+          packedBy: '',
+        },
+      ],
+      createdBy: 'Aarav Kapoor',
+      createdAt: iso(-2),
+      updatedAt: iso(-0.1),
+    },
+  ];
+
   return {
     version: STORE_VERSION,
     seededAt: iso(0),
@@ -341,6 +393,7 @@ export function buildSeed(now = Date.now()) {
     inventory: items,
     allocations,
     returnRequests,
+    carryLists,
     prizes,
     purchases,
     notifications,
@@ -353,6 +406,8 @@ export function buildSeed(now = Date.now()) {
       lowStockAlerts: true,
       returnReminders: true,
       weeklyDigest: false,
+      teamLogo: '',
+      idCardTerms: '',
     },
   };
 }

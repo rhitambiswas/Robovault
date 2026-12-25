@@ -1,10 +1,13 @@
 import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
   Mail,
+  MapPin,
+  PackageCheck,
   Phone,
   RotateCcw,
   Search,
@@ -40,7 +43,7 @@ import {
   setParticipantActive,
   updateParticipant,
 } from '../../lib/services';
-import { visibleAllocations } from '../../lib/metrics';
+import { carryListStats, visibleAllocations } from '../../lib/metrics';
 import {
   STATUS_META,
   cn,
@@ -265,6 +268,14 @@ function ParticipantDrawer({
     [state.returnRequests, participant.id],
   );
 
+  const eventCarryLists = useMemo(() => {
+    const needle = String(participant.event || '').trim().toLowerCase();
+    if (!needle) return [];
+    return (state.carryLists || []).filter(
+      (l) => String(l.event || '').trim().toLowerCase() === needle,
+    );
+  }, [state.carryLists, participant.event]);
+
   return (
     <Drawer
       open
@@ -400,6 +411,38 @@ function ParticipantDrawer({
             <dd className="mt-0.5 font-medium text-navy-900">{formatDate(participant.createdAt)}</dd>
           </div>
         </dl>
+
+        {eventCarryLists.length > 0 && (
+          <div className="space-y-2">
+            <h4 className="flex items-center gap-1.5 text-sm font-semibold text-navy-900">
+              <PackageCheck className="h-4 w-4 text-teal-600" aria-hidden="true" />
+              Event venue &amp; carry list
+            </h4>
+            {eventCarryLists.map((list) => {
+              const st = carryListStats(list);
+              return (
+                <div key={list.id} className="rounded-xl border border-blue-100 bg-blue-50/40 p-3.5 text-[12.5px]">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-navy-900">{list.title}</p>
+                      <p className="mt-1 flex items-center gap-1.5 text-navy-800">
+                        <Building2 className="h-3.5 w-3.5 shrink-0 text-blue-600" aria-hidden="true" />
+                        {list.collegeName}
+                      </p>
+                      <p className="mt-0.5 flex items-center gap-1.5 text-slate-600">
+                        <MapPin className="h-3.5 w-3.5 shrink-0 text-teal-600" aria-hidden="true" />
+                        {list.collegeLocation}
+                      </p>
+                    </div>
+                    <Badge tone={st.isComplete ? 'teal' : 'amber'}>
+                      {st.packedTypes}/{st.totalTypes} packed
+                    </Badge>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         <div>
           <div className="flex items-center justify-between">

@@ -141,6 +141,29 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
+    // -------------------------------------------------------------- carryLists
+    match /carryLists/{listId} {
+      // Approved participants can view event packing lists, college & location.
+      allow read: if isApprovedUser();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ----------------------------------- permanent QR audit & revocation logs
+    match /deletedItems/{docId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /canceledIdCards/{docId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /qrRegistry/{docId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
     // ---------------------------------------------------------------- settings
     match /settings/{docId} {
       allow read: if isApprovedUser();

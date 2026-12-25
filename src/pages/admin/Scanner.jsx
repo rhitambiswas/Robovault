@@ -8,6 +8,7 @@ import {
   ClipboardList,
   Flashlight,
   FlashlightOff,
+  IdCard,
   Info,
   Keyboard,
   Loader2,
@@ -20,8 +21,11 @@ import {
   Undo2,
   UserPlus,
   UserRound,
+  X,
+  Zap,
 } from 'lucide-react';
 import {
+  Avatar,
   Badge,
   Button,
   Card,
@@ -39,7 +43,13 @@ import { useQrScanner } from '../../hooks/useQrScanner';
 import { getState, useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
-import { verifyQrPayload, manualLookup } from '../../lib/qr';
+import {
+  isMemberQrPayload,
+  manualLookup,
+  manualMemberLookup,
+  verifyMemberQrPayload,
+  verifyQrPayload,
+} from '../../lib/qr';
 import { allocateItem, isOutsideRecipient, processReturn, recipientOf } from '../../lib/services';
 import { activeAllocationsFor, allocationStatus, itemStatus } from '../../lib/metrics';
 import {
@@ -52,6 +62,7 @@ import {
   dueLabel,
   formatDate,
   formatDateShort,
+  formatDateTime,
   toInputDate,
 } from '../../lib/utils';
 
@@ -684,8 +695,19 @@ export default function Scanner() {
   const [invalid, setInvalid] = useState('');
   const [manual, setManual] = useState('');
   const [manualError, setManualError] = useState('');
+  const [activeMemberId, setActiveMemberId] = useState(null);
+  const [autoAllocate, setAutoAllocate] = useState(true);
+  const [autoQty, setAutoQty] = useState(1);
+  const [autoDue, setAutoDue] = useState(() => toInputDate(addDays(new Date(), 7)));
+  const [scanBanner, setScanBanner] = useState(null); // { tone, title, message, at }
   const invalidTimer = useRef(null);
   const lastInvalidRef = useRef({ text: '', at: 0 });
+  const lastAutoScanRef = useRef({ key: '', at: 0 });
+
+  const activeMember = useMemo(
+    () => (activeMemberId ? state.users.find((u) => u.id === activeMemberId) || null : null),
+    [state.users, activeMemberId],
+  );
 
   const activeAllocationCount = useMemo(
     () => state.allocations.filter((a) => !a.returnedAt && a.quantity > 0).length,
@@ -708,14 +730,133 @@ export default function Scanner() {
     vibrate([25, 40, 25]);
   }, []);
 
+  const autoAllocateItemToMember = useCallback(
+    (targetItem, member, unit = null) => {
+      const avail = Math.max(0, Number(targetItem.quantityAvailable) || 0);
+      if (avail <= 0) {
+        vibrate([30, 50, 30]);
+        const msg = `${targetItem.name} is out of stock (0 available). Process a return first.`;
+        setScanBanner({ tone: 'red', title: 'Out of stock', message: msg, at: Date.now() });
+        toast.error(msg);
+        return false;
+      }
+      const qty = Math.max(1, Math.min(avail, Math.floor(Number(autoQty) || 1)));
+      const dueIso = autoDue ? new Date(`${autoDue}T17:00:00`).toISOString() : addDays(new Date(), 7).toISOString();
+      const res = allocateItem(
+        {
+          itemId: targetItem.id,
+          recipientType: 'participant',
+          participantId: member.id,
+          quantity: qty,
+          expectedReturnAt: dueIso,
+          notes: `Quick-allocated via ID card QR scan${unit ? ` (unit ${String(unit).padStart(3, '0')})` : ''}`,
+        },
+        user,
+      );
+      if (!res.ok) {
+        vibrate([30, 50, 30]);
+        setScanBanner({ tone: 'red', title: 'Allocation failed', message: res.error, at: Date.now() });
+        toast.error(res.error);
+        return false;
+      }
+      vibrate(90);
+      const remaining = avail - qty;
+      const msg = `${qty} × ${targetItem.name}${unit ? ` (U${String(unit).padStart(3, '0')})` : ''} allocated to ${member.name}. ${remaining} ${targetItem.unit} remaining.`;
+      setScanBanner({ tone: 'teal', title: 'Allocated automatically!', message: msg, at: Date.now() });
+      toast.success(`Allocated ${qty} × ${targetItem.name} to ${member.name}`);
+      setRecent((list) =>
+        [
+          {
+            id: `${Date.now()}-${Math.random()}`,
+            type: 'allocate',
+            outside: false,
+            itemName: targetItem.name,
+            participantName: member.name,
+            at: Date.now(),
+          },
+          ...list,
+        ].slice(0, 6),
+      );
+      return true;
+    },
+    [autoQty, autoDue, user, toast],
+  );
+
   const handleDetected = (text) => {
     const current = getState();
-    const res = verifyQrPayload(text, (id) => current.inventory.find((i) => i.id === id));
+    const now = Date.now();
+
+    // 1. Detect Member ID Card QR code first
+    if (isMemberQrPayload(text)) {
+      const mRes = verifyMemberQrPayload(
+        text,
+        (id) => current.users.find((u) => u.id === id),
+        { canceledIdCards: current.canceledIdCards },
+      );
+      if (!mRes.ok) {
+        const last = lastInvalidRef.current;
+        if (last.text === text && now - last.at < 2500) return;
+        lastInvalidRef.current = { text, at: now };
+        if (mRes.status === 'canceled_id') {
+          vibrate([40, 60, 40]);
+          const dateText = mRes.canceledAt ? formatDateTime(mRes.canceledAt) : 'Unknown date';
+          setInvalid('');
+          setScanBanner({
+            tone: 'red',
+            title: `ID card canceled · ${mRes.memberName}`,
+            message: `This ID card (${mRes.rollNo || 'No ID'}) was canceled on ${dateText}.${mRes.cancelReason ? ` Reason: ${mRes.cancelReason}.` : ''}`,
+            at: now,
+          });
+          return;
+        }
+        flashInvalid(mRes.reason);
+        return;
+      }
+      if (!mRes.user.active) {
+        flashInvalid(`${mRes.user.name}'s account is deactivated or not yet approved.`);
+        return;
+      }
+      const key = `member:${mRes.user.id}`;
+      if (lastAutoScanRef.current.key === key && now - lastAutoScanRef.current.at < 2000) return;
+      lastAutoScanRef.current = { key, at: now };
+
+      vibrate([60, 40, 60]);
+      setInvalid('');
+      setActiveMemberId(mRes.user.id);
+      setScanBanner({
+        tone: 'blue',
+        title: `ID verified: ${mRes.user.name}`,
+        message: autoAllocate
+          ? `Now scan any item QR label to allocate it automatically to ${mRes.user.name}.`
+          : `${mRes.user.name} selected. Turn on Auto-allocate to allocate on scan.`,
+        at: now,
+      });
+      toast.success(`Member detected: ${mRes.user.name}`);
+      return;
+    }
+
+    // 2. Otherwise verify Item QR code
+    const res = verifyQrPayload(
+      text,
+      (id) => current.inventory.find((i) => i.id === id),
+      { deletedItems: current.deletedItems },
+    );
     if (!res.ok) {
       const last = lastInvalidRef.current;
-      const now = Date.now();
       if (last.text === text && now - last.at < 2500) return;
       lastInvalidRef.current = { text, at: now };
+      if (res.status === 'deleted_item') {
+        vibrate([40, 60, 40]);
+        const dateText = res.deletedAt ? formatDateTime(res.deletedAt) : 'Unknown date';
+        setInvalid('');
+        setScanBanner({
+          tone: 'red',
+          title: `Item removed from inventory · ${res.itemName}`,
+          message: `${res.itemName} (${res.itemCode}) was removed from inventory on ${dateText}${res.deletedBy ? ` by ${res.deletedBy}` : ''}.`,
+          at: now,
+        });
+        return;
+      }
       flashInvalid(res.reason);
       return;
     }
@@ -723,6 +864,19 @@ export default function Scanner() {
       flashInvalid(`${res.item.name} is archived. Restore it from inventory before allocating.`);
       return;
     }
+
+    // If a participant ID card is active and auto-allocate is enabled, allocate immediately!
+    const currentMember = activeMemberId ? current.users.find((u) => u.id === activeMemberId) : null;
+    if (currentMember && autoAllocate) {
+      const key = `item:${res.item.id}:${res.unit || 'base'}:${currentMember.id}`;
+      if (lastAutoScanRef.current.key === key && now - lastAutoScanRef.current.at < 2500) return;
+      lastAutoScanRef.current = { key, at: now };
+      setInvalid('');
+      autoAllocateItemToMember(res.item, currentMember, res.unit || null);
+      return;
+    }
+
+    // Existing normal flow when no member ID is active (or auto-allocate is toggled off)
     vibrate(70);
     setInvalid('');
     setItemId(res.item.id);
@@ -802,13 +956,37 @@ export default function Scanner() {
     e.preventDefault();
     const value = manual.trim();
     if (!value) {
-      setManualError('Enter the backup key from the sticker (like BK-AB12-CD34), the printed item code, or the item ID.');
+      setManualError('Enter a member backup key/ID (like MB-XXXX-XXXX or RV-014) or an item code/backup key (like RV-1026 or BK-AB12-CD34).');
       return;
     }
     const current = getState();
+
+    // Check if the user typed a member ID card code / backup key
+    const memberFound = manualMemberLookup(value, current);
+    if (memberFound) {
+      if (!memberFound.user.active) {
+        setManualError(`${memberFound.user.name}'s account is deactivated or awaiting approval.`);
+        return;
+      }
+      setManualError('');
+      setManual('');
+      vibrate(50);
+      setActiveMemberId(memberFound.user.id);
+      setScanBanner({
+        tone: 'blue',
+        title: `ID verified: ${memberFound.user.name}`,
+        message: autoAllocate
+          ? `Now scan or enter an item code to allocate it automatically to ${memberFound.user.name}.`
+          : `${memberFound.user.name} selected.`,
+        at: Date.now(),
+      });
+      toast.success(`Member selected: ${memberFound.user.name}`);
+      return;
+    }
+
     const found = manualLookup(value, current);
     if (!found) {
-      setManualError(`No item matches “${value}”. Check the backup key, item code (like RV-1026) or item ID printed on the sticker.`);
+      setManualError(`No member or item matches “${value}”. Check the backup key, member ID, or item code.`);
       return;
     }
     if (found.item.archived) {
@@ -817,11 +995,25 @@ export default function Scanner() {
     }
     setManualError('');
     setManual('');
+
+    if (activeMember && autoAllocate) {
+      autoAllocateItemToMember(found.item, activeMember, found.unit || null);
+      return;
+    }
+
     vibrate(50);
     setItemId(found.item.id);
     setScannedUnit(found.unit || null);
     setSuccess(null);
     setPhase('found');
+  };
+
+  const handleTorchPress = () => {
+    if (!torchSupported) {
+      toast.info('Flashlight is not available on this camera or browser. Use a mobile rear camera over HTTPS for torch support.');
+      return;
+    }
+    toggleTorch();
   };
 
   const finishWorkflow = (payload) => {
@@ -963,6 +1155,29 @@ export default function Scanner() {
                   <div className="absolute right-3 top-2.5 flex gap-2">
                     <button
                       type="button"
+                      onClick={handleTorchPress}
+                      aria-pressed={torchOn}
+                      className={cn(
+                        'flex h-11 w-11 items-center justify-center rounded-full backdrop-blur transition active:scale-95',
+                        torchOn
+                          ? 'bg-amber-400 text-navy-900 shadow-lg shadow-amber-400/40'
+                          : torchSupported
+                            ? 'bg-black/45 text-white hover:bg-black/65'
+                            : 'bg-black/35 text-white/60 hover:bg-black/55',
+                      )}
+                      aria-label={torchOn ? 'Turn flashlight off' : 'Turn flashlight on'}
+                      title={
+                        torchSupported
+                          ? torchOn
+                            ? 'Turn flashlight off'
+                            : 'Turn flashlight on'
+                          : 'Flashlight (requires supported mobile camera)'
+                      }
+                    >
+                      {torchOn ? <Flashlight className="h-5 w-5" /> : <FlashlightOff className="h-5 w-5" />}
+                    </button>
+                    <button
+                      type="button"
                       onClick={switchCamera}
                       className="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur transition hover:bg-black/65 active:scale-95"
                       aria-label="Switch camera"
@@ -970,26 +1185,13 @@ export default function Scanner() {
                     >
                       <SwitchCamera className="h-5 w-5" />
                     </button>
-                    {torchSupported && (
-                      <button
-                        type="button"
-                        onClick={toggleTorch}
-                        aria-pressed={torchOn}
-                        className={cn(
-                          'flex h-11 w-11 items-center justify-center rounded-full backdrop-blur transition active:scale-95',
-                          torchOn ? 'bg-amber-400 text-navy-900' : 'bg-black/45 text-white hover:bg-black/65',
-                        )}
-                        aria-label={torchOn ? 'Turn flashlight off' : 'Turn flashlight on'}
-                        title={torchOn ? 'Turn flashlight off' : 'Turn flashlight on'}
-                      >
-                        {torchOn ? <Flashlight className="h-5 w-5" /> : <FlashlightOff className="h-5 w-5" />}
-                      </button>
-                    )}
                   </div>
 
                   <div className="pointer-events-none absolute inset-x-4 bottom-3 flex justify-center">
-                    <span className="rounded-full bg-black/50 px-3.5 py-1.5 text-[11px] font-medium text-white backdrop-blur">
-                      Align the QR label inside the frame
+                    <span className="rounded-full bg-black/55 px-3.5 py-1.5 text-[11px] font-medium text-white backdrop-blur">
+                      {activeMember && autoAllocate
+                        ? `Scan item QR to auto-allocate to ${activeMember.name}`
+                        : 'Scan a member ID card or an item QR label'}
                     </span>
                   </div>
                 </>
@@ -1031,6 +1233,37 @@ export default function Scanner() {
               )}
             </div>
 
+            {phase === 'scan' && scanBanner && (
+              <div
+                role="status"
+                className={cn(
+                  'flex items-start justify-between gap-2.5 border-t px-4 py-3 text-[13px] leading-relaxed',
+                  scanBanner.tone === 'teal' && 'border-teal-100 bg-teal-50 text-teal-900',
+                  scanBanner.tone === 'blue' && 'border-blue-100 bg-blue-50 text-blue-900',
+                  scanBanner.tone === 'red' && 'border-rose-100 bg-rose-50 text-rose-700',
+                )}
+              >
+                <div className="flex items-start gap-2.5">
+                  {scanBanner.tone === 'red' ? (
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <div>
+                    <p className="font-bold">{scanBanner.title}</p>
+                    <p className="text-[12.5px] opacity-90">{scanBanner.message}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setScanBanner(null)}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-black/5"
+                  aria-label="Dismiss message"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
             {phase === 'scan' && invalid && (
               <div role="alert" className="flex items-start gap-2.5 border-t border-rose-100 bg-rose-50 px-4 py-3 text-[13px] font-medium leading-relaxed text-rose-700">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1080,6 +1313,104 @@ export default function Scanner() {
         <div className="min-w-0 space-y-4">
           {phase === 'scan' && (
             <>
+              {/* Active participant ID card banner for auto-allocation */}
+              {activeMember && (
+                <Card className="overflow-hidden border-teal-200 bg-gradient-to-br from-teal-50/70 via-white to-blue-50/60 p-4 sm:p-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <Avatar name={activeMember.name} size="lg" tone="teal" />
+                      <div className="min-w-0">
+                        <p className="flex items-center gap-1 text-[10.5px] font-bold uppercase tracking-[0.14em] text-teal-700">
+                          <IdCard className="h-3.5 w-3.5" aria-hidden="true" />
+                          ID Card Detected
+                        </p>
+                        <h2 className="truncate font-display text-lg font-extrabold text-navy-900">
+                          {activeMember.name}
+                        </h2>
+                        <p className="truncate text-xs text-slate-500">
+                          {[activeMember.rollNo, activeMember.team, activeMember.event].filter(Boolean).join(' · ') || 'Participant'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveMemberId(null);
+                        setScanBanner(null);
+                      }}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 hover:text-navy-900"
+                      aria-label="Clear selected participant"
+                      title="Clear selected participant"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-100 bg-white/90 px-3 py-2.5">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-navy-900">
+                      <Zap className={cn('h-4 w-4', autoAllocate ? 'text-teal-600' : 'text-slate-400')} aria-hidden="true" />
+                      {autoAllocate ? 'Auto-allocate on item scan is ON' : 'Auto-allocate paused (manual mode)'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAutoAllocate((v) => !v)}
+                      className={cn(
+                        'rounded-full px-3 py-1 text-[11px] font-bold transition',
+                        autoAllocate
+                          ? 'bg-teal-600 text-white hover:bg-teal-700'
+                          : 'bg-slate-200 text-slate-700 hover:bg-slate-300',
+                      )}
+                    >
+                      {autoAllocate ? 'Turn OFF' : 'Turn ON'}
+                    </button>
+                  </div>
+
+                  {autoAllocate && (
+                    <div className="mt-3 grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label htmlFor="auto-qty" className="mb-1 block text-[11px] font-semibold text-slate-600">
+                          Default qty per scan
+                        </label>
+                        <div className="flex items-center rounded-xl border border-slate-200 bg-white p-1">
+                          <button
+                            type="button"
+                            onClick={() => setAutoQty((q) => Math.max(1, q - 1))}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-navy-900"
+                            aria-label="Decrease default quantity"
+                          >
+                            <Minus className="h-3.5 w-3.5" />
+                          </button>
+                          <span id="auto-qty" className="flex-1 text-center text-sm font-bold text-navy-900">
+                            {autoQty}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAutoQty((q) => q + 1)}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-navy-900"
+                            aria-label="Increase default quantity"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div>
+                        <label htmlFor="auto-due" className="mb-1 block text-[11px] font-semibold text-slate-600">
+                          Default return date
+                        </label>
+                        <Input
+                          id="auto-due"
+                          type="date"
+                          value={autoDue}
+                          min={toInputDate(new Date())}
+                          onChange={(e) => setAutoDue(e.target.value)}
+                          className="!min-h-[42px] !text-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </Card>
+              )}
+
               <Card className="p-4 sm:p-5">
                 <h2 className="flex items-center gap-2 font-display text-[15px] font-bold text-navy-900">
                   <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
@@ -1088,7 +1419,7 @@ export default function Scanner() {
                   Item damaged or camera blocked?
                 </h2>
                 <p className="mt-1.5 text-[13px] leading-relaxed text-slate-500">
-                  Type the backup key printed on the sticker (like BK-AB12-CD34), the item code (like RV-1026), the item ID or the exact item name.
+                  Type a member ID/backup key (like RV-014 or MB-XXXX-XXXX) or an item backup key/code (like BK-AB12-CD34 or RV-1026).
                 </p>
                 <form onSubmit={submitManual} className="mt-3 flex flex-col gap-2 min-[420px]:flex-row" noValidate>
                   <Input

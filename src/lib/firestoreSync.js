@@ -42,6 +42,8 @@ const DEFAULT_SETTINGS = {
   lowStockAlerts: true,
   returnReminders: true,
   weeklyDigest: false,
+  teamLogo: '',
+  idCardTerms: '',
 };
 
 let activeUnsubs = [];
@@ -79,6 +81,10 @@ export function emptyWorkspace(currentUser) {
     inventory: [],
     allocations: [],
     returnRequests: [],
+    carryLists: [],
+    deletedItems: [],
+    canceledIdCards: [],
+    qrRegistry: [],
     prizes: [],
     purchases: [],
     notifications: [],
@@ -156,8 +162,8 @@ export function startFirestoreSync(user, onReady) {
   const isAdmin = user.role === 'admin';
   const loaded = new Set();
   const expected = isAdmin
-    ? ['users', 'inventory', 'allocations', 'returnRequests', 'prizes', 'purchases', 'notifications', 'logs', 'settings']
-    : ['users', 'inventory', 'allocations', 'returnRequests', 'notifications', 'settings'];
+    ? ['users', 'inventory', 'allocations', 'returnRequests', 'carryLists', 'deletedItems', 'canceledIdCards', 'qrRegistry', 'prizes', 'purchases', 'notifications', 'logs', 'settings']
+    : ['users', 'inventory', 'allocations', 'returnRequests', 'carryLists', 'notifications', 'settings'];
 
   let readyCalled = false;
   const markLoaded = (key) => {
@@ -351,6 +357,74 @@ export function startFirestoreSync(user, onReady) {
       },
     ),
   );
+
+  register(
+    onSnapshot(
+      collection(db, 'carryLists'),
+      (snap) => {
+        const carryLists = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+        mutate((s) => ({ ...s, carryLists }));
+        markLoaded('carryLists');
+      },
+      (err) => {
+        handleSnapshotError('carryLists', err);
+        markLoaded('carryLists');
+      },
+    ),
+  );
+
+  if (isAdmin) {
+    register(
+      onSnapshot(
+        collection(db, 'deletedItems'),
+        (snap) => {
+          const deletedItems = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => String(b.deletedAt || '').localeCompare(String(a.deletedAt || '')));
+          mutate((s) => ({ ...s, deletedItems }));
+          markLoaded('deletedItems');
+        },
+        (err) => {
+          handleSnapshotError('deletedItems', err);
+          markLoaded('deletedItems');
+        },
+      ),
+    );
+
+    register(
+      onSnapshot(
+        collection(db, 'canceledIdCards'),
+        (snap) => {
+          const canceledIdCards = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => String(b.canceledAt || '').localeCompare(String(a.canceledAt || '')));
+          mutate((s) => ({ ...s, canceledIdCards }));
+          markLoaded('canceledIdCards');
+        },
+        (err) => {
+          handleSnapshotError('canceledIdCards', err);
+          markLoaded('canceledIdCards');
+        },
+      ),
+    );
+
+    register(
+      onSnapshot(
+        collection(db, 'qrRegistry'),
+        (snap) => {
+          const qrRegistry = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          mutate((s) => ({ ...s, qrRegistry }));
+          markLoaded('qrRegistry');
+        },
+        (err) => {
+          handleSnapshotError('qrRegistry', err);
+          markLoaded('qrRegistry');
+        },
+      ),
+    );
+  }
 
   register(
     onSnapshot(

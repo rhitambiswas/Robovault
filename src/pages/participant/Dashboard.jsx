@@ -4,11 +4,14 @@ import {
   AlertTriangle,
   ArrowRight,
   Bell,
+  Building2,
   CheckCircle2,
   Clock,
   History,
   Info,
+  MapPin,
   Package,
+  PackageCheck,
   Trophy,
   Undo2,
 } from 'lucide-react';
@@ -25,7 +28,7 @@ import {
 import ReturnRequestModal from '../../components/participant/ReturnRequestModal';
 import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
-import { allocationStatus, notificationsFor } from '../../lib/metrics';
+import { allocationStatus, carryListStats, notificationsFor } from '../../lib/metrics';
 import { eventMeta, eventTone } from '../../lib/events';
 import { markNotificationRead } from '../../lib/services';
 import {
@@ -121,6 +124,12 @@ export default function ParticipantDashboard() {
 
   const assignedEvent = user?.event || '';
   const assignedEventMeta = eventMeta(assignedEvent);
+  const eventCarryLists = useMemo(() => {
+    const all = state.carryLists || [];
+    if (!assignedEvent) return all.slice(0, 1);
+    const needle = assignedEvent.toLowerCase();
+    return all.filter((l) => String(l.event || '').toLowerCase() === needle);
+  }, [state.carryLists, assignedEvent]);
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -139,7 +148,7 @@ export default function ParticipantDashboard() {
         }
       />
 
-      {/* Assigned event */}
+      {/* Assigned event (shows event name, college name & location) */}
       {assignedEvent && (
         <Card className="relative overflow-hidden border-blue-100 bg-gradient-to-br from-blue-50/80 via-white to-teal-50/70 p-4 sm:p-5">
           <div className="flex flex-col gap-3.5 sm:flex-row sm:items-center sm:justify-between">
@@ -152,6 +161,18 @@ export default function ParticipantDashboard() {
                 <h2 className="mt-0.5 font-display text-[19px] font-extrabold leading-tight tracking-tight text-navy-900 sm:text-[22px]">
                   {assignedEvent}
                 </h2>
+                {eventCarryLists.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px]">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-navy-900">
+                      <Building2 className="h-4 w-4 shrink-0 text-blue-600" aria-hidden="true" />
+                      {eventCarryLists[0].collegeName}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-slate-600">
+                      <MapPin className="h-4 w-4 shrink-0 text-teal-600" aria-hidden="true" />
+                      {eventCarryLists[0].collegeLocation}
+                    </span>
+                  </div>
+                )}
                 <p className="mt-1 max-w-xl text-[12.5px] leading-relaxed text-slate-600">
                   {assignedEventMeta?.tagline || 'Your lab admin has assigned you to this event.'}
                 </p>
@@ -162,6 +183,54 @@ export default function ParticipantDashboard() {
             </Badge>
           </div>
         </Card>
+      )}
+
+      {/* Event carry list (college, location & packing progress) */}
+      {eventCarryLists.length > 0 && (
+        <div className="grid gap-3 md:grid-cols-2">
+          {eventCarryLists.map((list) => {
+            const st = carryListStats(list);
+            return (
+              <Card key={list.id} className="p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-[0.14em] text-teal-700">
+                      <PackageCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                      Things to Carry
+                    </p>
+                    <h3 className="mt-1 truncate font-display text-[15.5px] font-bold text-navy-900">{list.title}</h3>
+                    <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-navy-800">
+                      <Building2 className="h-3.5 w-3.5 shrink-0 text-blue-600" aria-hidden="true" />
+                      <span className="truncate">{list.collegeName}</span>
+                    </p>
+                    <p className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
+                      <MapPin className="h-3.5 w-3.5 shrink-0 text-teal-600" aria-hidden="true" />
+                      <span className="truncate">{list.collegeLocation}</span>
+                    </p>
+                  </div>
+                  <Badge tone={st.isComplete ? 'teal' : 'amber'}>
+                    {st.isComplete ? 'Ready' : `${st.unpackedTypes} left`}
+                  </Badge>
+                </div>
+                <div className="mt-3">
+                  <div className="flex items-center justify-between text-[11.5px]">
+                    <span className="text-slate-500">
+                      {st.packedTypes}/{st.totalTypes} items packed
+                    </span>
+                    <span className="font-bold text-navy-900">{st.percent}%</span>
+                  </div>
+                  <ProgressBar value={st.percent} tone={st.isComplete ? 'teal' : 'blue'} className="mt-1.5" />
+                </div>
+                <Link
+                  to="/app/carry"
+                  className={buttonClasses({ variant: 'secondary', size: 'sm', className: 'mt-3 w-full' })}
+                >
+                  View packing list <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              </Card>
+            );
+          })}
+        </div>
       )}
 
       {/* Overdue banner */}

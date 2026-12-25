@@ -179,3 +179,26 @@ export function findItem(state, itemId) {
 export function findUser(state, userId) {
   return state.users.find((u) => u.id === userId);
 }
+
+/** Packing progress helper for an event carry list. */
+export function carryListStats(list) {
+  const items = Array.isArray(list?.items) ? list.items : [];
+  const totalTypes = items.length;
+  const packedTypes = items.filter((i) => (Number(i.packedQty) || 0) >= (Number(i.quantity) || 1)).length;
+  const totalUnits = items.reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+  const packedUnits = items.reduce(
+    (s, i) => s + Math.min(Number(i.quantity) || 0, Number(i.packedQty) || 0),
+    0,
+  );
+  const percent = totalUnits > 0 ? Math.round((packedUnits / totalUnits) * 100) : 0;
+  return {
+    totalTypes,
+    packedTypes,
+    unpackedTypes: Math.max(0, totalTypes - packedTypes),
+    totalUnits,
+    packedUnits,
+    remainingUnits: Math.max(0, totalUnits - packedUnits),
+    percent,
+    isComplete: totalTypes > 0 && packedTypes === totalTypes,
+  };
+}

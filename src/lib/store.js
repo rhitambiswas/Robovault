@@ -18,7 +18,13 @@ function loadInitial() {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.version === STORE_VERSION && Array.isArray(parsed.inventory)) {
-        return parsed;
+        return {
+          ...parsed,
+          carryLists: Array.isArray(parsed.carryLists) ? parsed.carryLists : [],
+          deletedItems: Array.isArray(parsed.deletedItems) ? parsed.deletedItems : [],
+          canceledIdCards: Array.isArray(parsed.canceledIdCards) ? parsed.canceledIdCards : [],
+          qrRegistry: Array.isArray(parsed.qrRegistry) ? parsed.qrRegistry : [],
+        };
       }
       // Non-destructive upgrade from v4: keep the workspace, add the new
       // participant "event" field to seeded accounts that do not have one yet.

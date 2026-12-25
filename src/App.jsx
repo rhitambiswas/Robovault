@@ -12,8 +12,11 @@ import Overview from './pages/admin/Overview';
 import Inventory from './pages/admin/Inventory';
 import AddItem from './pages/admin/AddItem';
 import LabelSheet from './pages/admin/LabelSheet';
+import IdCards from './pages/admin/IdCards';
 import Scanner from './pages/admin/Scanner';
 import Allocations from './pages/admin/Allocations';
+import CarryLists from './pages/admin/CarryLists';
+import EventRoster from './pages/admin/EventRoster';
 import Participants from './pages/admin/Participants';
 import Returns from './pages/admin/Returns';
 import Finance from './pages/admin/Finance';
@@ -25,6 +28,7 @@ import Settings from './pages/admin/Settings';
 import ParticipantLayout from './layouts/ParticipantLayout';
 import ParticipantDashboard from './pages/participant/Dashboard';
 import MyEquipment from './pages/participant/MyEquipment';
+import ParticipantCarryLists from './pages/participant/CarryLists';
 import ReturnRequests from './pages/participant/ReturnRequests';
 import HistoryPage from './pages/participant/History';
 import Notifications from './pages/participant/Notifications';
@@ -123,8 +127,11 @@ export default function App() {
         <Route path="inventory" element={<Inventory />} />
         <Route path="add-item" element={<AddItem />} />
         <Route path="labels" element={<LabelSheet />} />
+        <Route path="id-cards" element={<IdCards />} />
         <Route path="scan" element={<Scanner />} />
         <Route path="allocations" element={<Allocations />} />
+        <Route path="carry" element={<CarryLists />} />
+        <Route path="event-roster" element={<EventRoster />} />
         <Route path="participants" element={<Participants />} />
         <Route path="returns" element={<Returns />} />
         <Route path="finance" element={<Finance />} />
@@ -146,6 +153,7 @@ export default function App() {
       >
         <Route index element={<ParticipantDashboard />} />
         <Route path="equipment" element={<MyEquipment />} />
+        <Route path="carry" element={<ParticipantCarryLists />} />
         <Route path="requests" element={<ReturnRequests />} />
         <Route path="history" element={<HistoryPage />} />
         <Route path="notifications" element={<Notifications />} />

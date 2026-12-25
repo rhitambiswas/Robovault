@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   LogOut,
   Package,
+  PackageCheck,
   Undo2,
   User,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ import { cn } from '../lib/utils';
 const NAV_ITEMS = [
   { to: '/app', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/app/equipment', label: 'My Equipment', icon: Package },
+  { to: '/app/carry', label: 'Things to Carry', icon: PackageCheck },
   { to: '/app/requests', label: 'Return Requests', icon: Undo2, badge: 'requests' },
   { to: '/app/history', label: 'Allocation History', icon: History },
   { to: '/app/notifications', label: 'Notifications', icon: Bell, badge: 'unread' },
