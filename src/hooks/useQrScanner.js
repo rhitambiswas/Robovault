@@ -15,6 +15,10 @@ export function useQrScanner({ onDetected } = {}) {
   const timerRef = useRef(null);
   const canvasRef = useRef(null);
   const mountedRef = useRef(true);
+  // Each start() gets a token. stop(), unmount or a newer start() invalidates
+  // earlier pending attempts so a late-resolving getUserMedia cannot leak a
+  // camera stream or overwrite the current one.
+  const attemptRef = useRef(0);
   const onDetectedRef = useRef(onDetected);
   onDetectedRef.current = onDetected;
 
@@ -26,6 +30,37 @@ export function useQrScanner({ onDetected } = {}) {
   const [facing, setFacing] = useState('environment');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  // Browser camera permission as reported by the Permissions API:
+  // granted | prompt | denied | unknown (API unavailable).
+  const [permission, setPermission] = useState('unknown');
+  const permissionRef = useRef('unknown');
+
+  useEffect(() => {
+    let alive = true;
+    let statusObj = null;
+    const apply = (value) => {
+      if (!alive) return;
+      permissionRef.current = value;
+      setPermission(value);
+    };
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'camera' })
+        .then((result) => {
+          if (!alive) return;
+          statusObj = result;
+          apply(result.state);
+          result.onchange = () => apply(result.state);
+        })
+        .catch(() => {
+          /* Permissions API does not know about 'camera' in this browser */
+        });
+    }
+    return () => {
+      alive = false;
+      if (statusObj) statusObj.onchange = null;
+    };
+  }, []);
 
   const clearLoop = useCallback(() => {
     if (timerRef.current) {
@@ -52,6 +87,7 @@ export function useQrScanner({ onDetected } = {}) {
   }, [clearLoop]);
 
   const stop = useCallback(() => {
+    attemptRef.current += 1;
     stopStream();
     setStatus('idle');
     setTorchOn(false);
@@ -60,6 +96,8 @@ export function useQrScanner({ onDetected } = {}) {
 
   const start = useCallback(
     async ({ cycleDevice = false } = {}) => {
+      const attempt = ++attemptRef.current;
+      const cancelled = () => !mountedRef.current || attemptRef.current !== attempt;
       setError(null);
 
       if (typeof window !== 'undefined' && !window.isSecureContext) {
@@ -124,8 +162,14 @@ export function useQrScanner({ onDetected } = {}) {
 
       try {
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
-        if (!mountedRef.current) {
-          stream.getTracks().forEach((t) => t.stop());
+        if (cancelled()) {
+          stream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              /* ignore */
+            }
+          });
           return;
         }
         streamRef.current = stream;
@@ -160,8 +204,14 @@ export function useQrScanner({ onDetected } = {}) {
           /* ignore */
         }
 
-        if (!mountedRef.current) {
-          stopStream();
+        if (cancelled()) {
+          stream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              /* ignore */
+            }
+          });
           return;
         }
         setStatus('running');
@@ -172,6 +222,7 @@ export function useQrScanner({ onDetected } = {}) {
         let lastScan = 0;
 
         timerRef.current = setInterval(() => {
+          if (attemptRef.current !== attempt) return;
           const v = videoRef.current;
           if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
           const now = performance.now();
@@ -194,15 +245,33 @@ export function useQrScanner({ onDetected } = {}) {
           }
         }, 130);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (cancelled()) return;
         const name = err?.name || '';
         let info;
         if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') {
+          // Ask the Permissions API why it failed: a dismissed prompt ('prompt')
+          // can pop up again on the next click, while a remembered block
+          // ('denied') needs the user to re-enable the camera for the site.
+          let state = permissionRef.current;
+          try {
+            if (navigator.permissions?.query) {
+              const result = await navigator.permissions.query({ name: 'camera' });
+              state = result.state;
+              permissionRef.current = result.state;
+              if (!cancelled()) setPermission(result.state);
+            }
+          } catch {
+            /* keep the last known permission state */
+          }
+          if (cancelled()) return;
           info = {
             code: 'denied',
+            permission: state,
             title: 'Camera permission blocked',
             message:
-              'Allow camera access for this site in your browser settings, then tap “Try again”. On iPhone, use Settings → Safari → Camera. You can always enter the item ID manually.',
+              state === 'prompt' || state === 'granted' || state === 'unknown'
+                ? 'RoboVault needs your camera to scan QR labels. Tap “Allow camera access” — your browser will pop up asking for permission, choose Allow and scanning starts.'
+                : 'Chrome is blocking the camera for this site. Tap “Allow camera access”; if no popup appears, enable Camera from the site controls next to the address bar.',
           };
         } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
           info = {
@@ -251,6 +320,7 @@ export function useQrScanner({ onDetected } = {}) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      attemptRef.current += 1;
       stopStream();
     };
   }, [stopStream]);
@@ -267,5 +337,6 @@ export function useQrScanner({ onDetected } = {}) {
     toggleTorch,
     facing,
     deviceCount: devices.length,
+    permission,
   };
 }

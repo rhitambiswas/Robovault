@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   Building2,
-  CameraOff,
   CheckCircle2,
   ClipboardList,
   Flashlight,
@@ -15,7 +14,6 @@ import {
   Minus,
   Plus,
   QrCode,
-  RotateCcw,
   ScanLine,
   ShieldCheck,
   SwitchCamera,
@@ -36,6 +34,7 @@ import {
   buttonClasses,
 } from '../../components/ui';
 import AllocationLookup from '../../components/inventory/AllocationLookup';
+import CameraErrorCard from '../../components/inventory/CameraErrorCard';
 import { useQrScanner } from '../../hooks/useQrScanner';
 import { getState, useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
@@ -733,14 +732,54 @@ export default function Scanner() {
   };
 
   const scanner = useQrScanner({ onDetected: handleDetected });
-  const { videoRef, status, error, start, stop, switchCamera, torchSupported, torchOn, toggleTorch, facing } = scanner;
+  const {
+    videoRef,
+    status,
+    error,
+    start,
+    stop,
+    switchCamera,
+    torchSupported,
+    torchOn,
+    toggleTorch,
+    facing,
+    permission,
+  } = scanner;
+
+  const scanningNow = tab === 'scan' && phase === 'scan';
 
   // Start the camera only while the Scan tab is open in the scan phase;
   // release it during lookups and every other workflow phase.
   useEffect(() => {
-    if (tab === 'scan' && phase === 'scan') start();
+    if (scanningNow) start();
     else stop();
-  }, [tab, phase, start, stop]);
+  }, [scanningNow, start, stop]);
+
+  // If the admin turned the camera back on from the browser's site controls
+  // after a denial, resume scanning automatically without another tap.
+  useEffect(() => {
+    if (scanningNow && status === 'error' && error?.code === 'denied' && permission === 'granted') {
+      start();
+    }
+  }, [scanningNow, status, error, permission, start]);
+
+  // Browsers without the Permissions API (older Safari) cannot tell us when
+  // the camera was re-enabled. When the admin returns to this window after a
+  // denial, ask again so the browser can show its permission popup.
+  useEffect(() => {
+    if (!scanningNow || status !== 'error' || error?.code !== 'denied' || permission !== 'unknown') {
+      return undefined;
+    }
+    const retry = () => {
+      if (document.visibilityState === 'visible') start();
+    };
+    window.addEventListener('focus', retry);
+    document.addEventListener('visibilitychange', retry);
+    return () => {
+      window.removeEventListener('focus', retry);
+      document.removeEventListener('visibilitychange', retry);
+    };
+  }, [scanningNow, status, error, permission, start]);
 
   useEffect(
     () => () => {
@@ -882,13 +921,24 @@ export default function Scanner() {
         {/* ------------------------------------------------ Camera */}
         <div className="space-y-4">
           <Card className="overflow-hidden">
-            <div className="relative aspect-[4/3] w-full overflow-hidden bg-navy-950 sm:aspect-[16/10] lg:aspect-[4/3]">
+            <div
+              className={cn(
+                'relative w-full overflow-hidden bg-navy-950',
+                phase === 'scan' && status === 'error' && error
+                  ? 'min-h-[300px]'
+                  : 'aspect-[4/3] sm:aspect-[16/10] lg:aspect-[4/3]',
+              )}
+            >
               <video
                 ref={videoRef}
                 playsInline
                 muted
                 aria-label="Camera preview for QR scanning"
-                className={cn('h-full w-full object-cover transition-opacity duration-300', phase === 'scan' && status === 'running' ? 'opacity-100' : 'opacity-0')}
+                className={cn(
+                  'pointer-events-none h-full w-full object-cover transition-opacity duration-300',
+                  phase === 'scan' && status === 'running' ? 'opacity-100' : 'opacity-0',
+                  phase === 'scan' && status === 'error' && error && 'absolute inset-0',
+                )}
               />
 
               {/* Live scanning overlay */}
@@ -954,19 +1004,16 @@ export default function Scanner() {
                 </div>
               )}
 
-              {/* Error */}
+              {/* Error / permission denied — tapping "Allow camera access" re-opens the browser prompt */}
               {phase === 'scan' && status === 'error' && error && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center px-5 py-6 text-center text-white sm:px-10">
-                  <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/10 text-amber-300">
-                    <CameraOff className="h-6 w-6" aria-hidden="true" />
-                  </span>
-                  <h3 className="mt-3 font-display text-base font-bold">{error.title}</h3>
-                  <p className="mt-1.5 max-w-sm text-[12.5px] leading-relaxed text-navy-200">{error.message}</p>
-                  <div className="mt-4 flex flex-wrap justify-center gap-2">
-                    <Button size="md" variant="white" onClick={() => start()}>
-                      <RotateCcw className="h-4 w-4" aria-hidden="true" /> Try again
-                    </Button>
-                  </div>
+                <div className="relative z-10 flex min-h-[300px] items-center justify-center">
+                  <CameraErrorCard
+                    error={error}
+                    permission={permission}
+                    onAllow={() => start()}
+                    tone="dark"
+                    compact
+                  />
                 </div>
               )}
 
