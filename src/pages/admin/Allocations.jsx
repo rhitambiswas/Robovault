@@ -26,7 +26,7 @@ import {
 import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
-import { processReturn } from '../../lib/services';
+import { isOutsideRecipient, processReturn, recipientOf } from '../../lib/services';
 import { allocationStatus, findItem } from '../../lib/metrics';
 import {
   CONDITIONS,
@@ -92,6 +92,20 @@ export function ProcessReturnModal({ allocation, onClose }) {
       }
     >
       <form onSubmit={submit} className="space-y-4" noValidate>
+        {isOutsideRecipient(allocation) && (
+          <div className="rounded-xl border border-violet-200/80 bg-violet-50/60 px-3.5 py-3 text-[12.5px] leading-relaxed text-violet-900">
+            <p className="flex flex-wrap items-center gap-1.5 font-semibold">
+              Outside team member
+              <Badge tone="violet">{allocation.externalName || allocation.participantName}</Badge>
+            </p>
+            <p className="mt-1">
+              {[allocation.externalTeam, allocation.externalContact, allocation.externalId && `ID ${allocation.externalId}`]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-2.5 rounded-2xl bg-slate-50 p-3.5 text-[13px]">
           <div>
             <p className="text-[11px] text-slate-500">Item</p>
@@ -218,6 +232,7 @@ export default function Allocations() {
         const item = state.inventory.find((i) => i.id === a.itemId);
         return {
           ...a,
+          recipient: recipientOf(a),
           status: allocationStatus(a, state.returnRequests),
           unit: item?.unit || 'pcs',
           itemCode: item?.itemCode || '—',
@@ -242,7 +257,7 @@ export default function Allocations() {
       if (fromTime && t < fromTime) return false;
       if (toTime && t > toTime) return false;
       if (term) {
-        const hay = `${r.itemName} ${r.itemCode} ${r.participantName} ${r.allocatedByName}`.toLowerCase();
+        const hay = `${r.itemName} ${r.itemCode} ${r.participantName} ${r.allocatedByName} ${r.recipient.team} ${r.recipient.contact} ${r.recipient.idNumber}`.toLowerCase();
         if (!hay.includes(term)) return false;
       }
       return true;
@@ -270,7 +285,7 @@ export default function Allocations() {
     <div className="space-y-5">
       <PageHeader
         title="Allocations"
-        subtitle="Every item checked out to a participant, with due dates and return status."
+        subtitle="Every item checked out to a team participant or an outside team member, with due dates and return status."
       />
 
       {/* Quick status chips */}
@@ -299,7 +314,7 @@ export default function Allocations() {
 
       <Card className="p-3 sm:p-4">
         <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,190px)_minmax(0,170px)_minmax(0,160px)_minmax(0,160px)]">
-          <SearchInput value={search} onChange={setSearch} placeholder="Search item, participant, allocator…" className="sm:col-span-2 xl:col-span-1" />
+          <SearchInput value={search} onChange={setSearch} placeholder="Search item, person, team, allocator…" className="sm:col-span-2 xl:col-span-1" />
           <Select aria-label="Filter by participant" value={participantId} onChange={(e) => setParticipantId(e.target.value)}>
             <option value="all">All participants</option>
             {participants.map((p) => (
@@ -371,7 +386,15 @@ export default function Allocations() {
                           <p className="text-xs text-slate-500">{r.itemCode}</p>
                         </td>
                         <td className="px-4 py-3">
-                          <p className="text-[13px] font-medium text-navy-800">{r.participantName}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="text-[13px] font-medium text-navy-800">{r.participantName}</p>
+                            {r.recipient.type === 'external' && <Badge tone="violet">Outside team</Badge>}
+                          </div>
+                          {r.recipient.type === 'external' && (
+                            <p className="mt-0.5 max-w-[220px] truncate text-xs text-slate-500">
+                              {[r.recipient.team, r.recipient.contact].filter(Boolean).join(' · ')}
+                            </p>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-[13px] font-semibold text-navy-900">
                           {r.quantity} <span className="font-normal text-slate-400">{r.unit}</span>
@@ -421,7 +444,15 @@ export default function Allocations() {
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-[14.5px] font-semibold leading-snug text-navy-900">{r.itemName}</p>
-                      <p className="mt-0.5 text-xs text-slate-500">{r.itemCode} · {r.participantName}</p>
+                      <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                        {r.itemCode} · {r.participantName}
+                        {r.recipient.type === 'external' && <Badge tone="violet">Outside team</Badge>}
+                      </p>
+                      {r.recipient.type === 'external' && (
+                        <p className="mt-0.5 break-words text-[11.5px] text-slate-500">
+                          {[r.recipient.team, r.recipient.contact].filter(Boolean).join(' · ')}
+                        </p>
+                      )}
                     </div>
                     <Badge tone={meta.tone} dot>{meta.label}</Badge>
                   </div>

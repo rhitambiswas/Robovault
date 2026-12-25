@@ -4,7 +4,9 @@ import {
   buildLabelEntries,
   chunkLabels,
   labelHtml,
+  labelKey,
   labelSheetCss,
+  normalizeLabelSpec,
 } from '../../lib/qr';
 
 /** Injects the shared 30 mm sticker / A4 sheet styles once into the document head. */
@@ -14,17 +16,22 @@ export function StickerStyles() {
 }
 
 /**
- * Generates QR images for the given items. Regenerates whenever an item's
- * salt or code changes (for example after "Reissue QR").
+ * Generates QR images for the given label specs (plain items for one shared
+ * sticker, or `{ item, unit }` for unique unit-wise stickers). Regenerates
+ * whenever an item's salt, code, unit count or unit selection changes.
  */
-export function useLabelEntries(items) {
-  const list = items || [];
-  const key = list.map((i) => `${i.id}:${i.itemCode}:${i.qrSalt}`).join('|');
+export function useLabelEntries(specs) {
+  const list = useMemo(() => (specs || []).map(normalizeLabelSpec), [specs]);
+  const key = list
+    .map(({ item, unit }) => `${item.id}:${item.itemCode}:${item.qrSalt}:${unit || ''}`)
+    .join('|');
+  const latest = useRef(list);
+  latest.current = list;
   const [result, setResult] = useState(() => ({ entries: [], loading: list.length > 0 }));
 
   useEffect(() => {
     let alive = true;
-    const current = list;
+    const current = latest.current;
     if (current.length === 0) {
       setResult({ entries: [], loading: false });
       return undefined;
@@ -40,7 +47,7 @@ export function useLabelEntries(items) {
     return () => {
       alive = false;
     };
-    // `key` captures the identity, code and salt of every item in `list`.
+    // `key` captures the identity, code, salt and unit of every label spec.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
@@ -104,9 +111,14 @@ export function StickerPreview({ entry, maxScale = 1.5 }) {
  * `scale` is applied with CSS zoom so the fixed A4 width fits its container.
  */
 export function StickerSheetPreview({ entries, scale = 1 }) {
-  const pages = useMemo(() => chunkLabels(entries, LABELS_PER_SHEET), [entries]);
-  const label = useMemo(
-    () => new Map(entries.map((entry) => [entry.item.id, labelHtml(entry)])),
+  const pages = useMemo(
+    () =>
+      chunkLabels(entries, LABELS_PER_SHEET).map((page) =>
+        page.map((entry) => ({
+          key: entry.key || labelKey({ item: entry.item, unit: entry.unit }),
+          html: labelHtml(entry),
+        })),
+      ),
     [entries],
   );
 
@@ -121,9 +133,9 @@ export function StickerSheetPreview({ entries, scale = 1 }) {
         >
           {page.map((entry) => (
             <div
-              key={entry.item.id}
+              key={entry.key}
               className="contents"
-              dangerouslySetInnerHTML={{ __html: label.get(entry.item.id) }}
+              dangerouslySetInnerHTML={{ __html: entry.html }}
             />
           ))}
         </div>

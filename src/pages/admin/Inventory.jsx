@@ -12,6 +12,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Tag,
+  Trash2,
 } from 'lucide-react';
 import {
   Badge,
@@ -30,6 +31,7 @@ import {
   ItemDetailsModal,
   ItemFormModal,
   QrCodeModal,
+  SecureDeleteModal,
 } from '../../components/inventory/InventoryModals';
 import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
@@ -63,6 +65,7 @@ export default function Inventory() {
   const [formState, setFormState] = useState(null); // { item } | null
   const [qrItem, setQrItem] = useState(null);
   const [archiveTarget, setArchiveTarget] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
 
   useEffect(() => {
     if (urlQuery) {
@@ -138,6 +141,11 @@ export default function Inventory() {
   const openArchive = (item) => {
     setDetailId(null);
     setArchiveTarget(item);
+  };
+  const openDelete = (item) => {
+    setDetailId(null);
+    setArchiveTarget(null);
+    setDeleteTarget(item);
   };
 
   const visibleUnits = filtered.filter((i) => !i.archived).reduce((s, i) => s + i.quantityAvailable, 0);
@@ -299,10 +307,13 @@ export default function Inventory() {
                                 <RotateCcw className="h-4 w-4" />
                               </IconButton>
                             ) : (
-                              <IconButton label="Archive item" size="iconSm" onClick={() => openArchive(item)} className="hover:bg-rose-50 hover:text-rose-600">
+                              <IconButton label="Archive item" size="iconSm" onClick={() => openArchive(item)} className="hover:bg-amber-50 hover:text-amber-700">
                                 <Archive className="h-4 w-4" />
                               </IconButton>
                             )}
+                            <IconButton label="Delete item permanently" size="iconSm" onClick={() => openDelete(item)} className="hover:bg-rose-50 hover:text-rose-600">
+                              <Trash2 className="h-4 w-4" />
+                            </IconButton>
                           </div>
                         </td>
                       </tr>
@@ -388,12 +399,19 @@ export default function Inventory() {
           onShowQr={openQr}
           onArchive={openArchive}
           onRestore={handleRestore}
+          onDelete={openDelete}
         />
       )}
       {formState && (
         <ItemFormModal open item={formState.item} onClose={() => setFormState(null)} />
       )}
       {qrItem && <QrCodeModal open item={qrItem} onClose={() => setQrItem(null)} />}
+      <SecureDeleteModal
+        open={Boolean(deleteTarget)}
+        item={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={() => setDeleteTarget(null)}
+      />
 
       <ConfirmDialog
         open={Boolean(archiveTarget)}

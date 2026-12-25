@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   onSnapshot,
@@ -382,6 +383,13 @@ export function fsUpdate(colName, docId, patch) {
   if (!colName || !docId || !isFirestoreSyncActive()) return;
   updateDoc(doc(db, colName, docId), sanitizeForFirestore(patch)).catch((err) => {
     console.warn(`[RoboVault Firestore] Failed to update ${colName}/${docId}:`, err);
+  });
+}
+
+export function fsDelete(colName, docId) {
+  if (!colName || !docId || !isFirestoreSyncActive()) return;
+  deleteDoc(doc(db, colName, docId)).catch((err) => {
+    console.warn(`[RoboVault Firestore] Failed to delete ${colName}/${docId}:`, err);
   });
 }
 

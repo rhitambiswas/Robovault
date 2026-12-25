@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   KeyRound,
   Layers,
+  Minus,
+  Plus,
   Printer,
   QrCode,
   RefreshCcw,
@@ -30,14 +32,19 @@ import {
 } from '../../components/inventory/QrSticker';
 import { useStore } from '../../lib/store';
 import { useToast } from '../../context/ToastContext';
-import { LABELS_PER_SHEET, printQrLabels } from '../../lib/qr';
+import {
+  LABELS_PER_SHEET,
+  MAX_UNIT_LABELS,
+  printQrLabels,
+  unitLabelLimit,
+} from '../../lib/qr';
 import { cn } from '../../lib/utils';
 
 const SECURITY_POINTS = [
   {
     icon: ShieldCheck,
     title: 'Signed QR code',
-    body: 'Every code is signed with the item code, item id and a per-item secret salt. Edited, forged or revoked codes fail verification.',
+    body: 'Every code is signed with the item code, item id and a per-item secret salt. Quantity-wise stickers also bind a unit number, so every unit is unique. Edited, forged or revoked codes fail verification.',
   },
   {
     icon: Ruler,
@@ -47,12 +54,12 @@ const SECURITY_POINTS = [
   {
     icon: KeyRound,
     title: 'Backup key if QR is damaged',
-    body: 'The sticker prints a BK-XXXX-XXXX backup key and item code. Type either in the QR Scanner to identify the component without the QR.',
+    body: 'Every sticker prints a BK-XXXX-XXXX backup key and item code — unit-wise stickers each get their own key. Type either in the QR Scanner to identify the component without the QR.',
   },
   {
     icon: RefreshCcw,
     title: 'Revoke and reissue',
-    body: 'Reissuing an item’s QR label rotates its salt. Every sticker printed before the reissue stops verifying immediately.',
+    body: 'Reissuing an item’s QR label rotates its salt. Every sticker printed before the reissue — shared and unit-wise — stops verifying immediately.',
   },
 ];
 
@@ -71,6 +78,7 @@ export default function LabelSheet() {
 
   const rawItems = searchParams.get('items');
   const fromAdded = searchParams.get('source') === 'added';
+  const unitsMode = searchParams.get('units');
 
   const requestedIds = useMemo(() => {
     if (rawItems === null) return null;
@@ -87,6 +95,21 @@ export default function LabelSheet() {
       if (valid.size > 0) return valid;
     }
     return new Set(activeItems.map((i) => i.id));
+  });
+
+  // Unit-wise labels: itemId -> number of unique unit stickers (absent = one shared product label).
+  const [unitCounts, setUnitCounts] = useState(() => {
+    const init = {};
+    if (unitsMode === 'full') {
+      activeItems.forEach((item) => {
+        if (item.trackingType !== 'bulk') return;
+        if (requestedIds && !requestedIds.has(item.id)) return;
+        if (!requestedIds && !selected.has(item.id)) return;
+        const limit = Math.max(1, unitLabelLimit(item));
+        if (requestedIds) init[item.id] = limit;
+      });
+    }
+    return init;
   });
   const [query, setQuery] = useState('');
   const [printing, setPrinting] = useState(false);
@@ -127,31 +150,97 @@ export default function LabelSheet() {
     );
   }, [activeItems, query]);
 
-  const { entries, loading } = useLabelEntries(selectedItems);
-  const sheetCount = Math.max(1, Math.ceil(selectedItems.length / LABELS_PER_SHEET));
+  // Label specs: `{ item, unit }` for each unique unit sticker, plain shared specs otherwise.
+  const specs = useMemo(() => {
+    const out = [];
+    selectedItems.forEach((item) => {
+      const rawCount = unitCounts[item.id];
+      if (item.trackingType === 'bulk' && rawCount) {
+        const limit = Math.max(1, unitLabelLimit(item));
+        const count = Math.max(1, Math.min(limit, Math.floor(Number(rawCount) || 1)));
+        for (let unit = 1; unit <= count; unit += 1) out.push({ item, unit });
+      } else {
+        out.push({ item, unit: null });
+      }
+    });
+    return out;
+  }, [selectedItems, unitCounts]);
+
+  const totalLabels = specs.length;
+  const unitWiseLabels = specs.filter((spec) => spec.unit).length;
+  const sheetCount = Math.max(1, Math.ceil(totalLabels / LABELS_PER_SHEET));
+  const selectedBulkItems = selectedItems.filter((item) => item.trackingType === 'bulk');
+
+  const { entries, loading } = useLabelEntries(specs);
 
   const toggle = (id) => {
+    const removing = selected.has(id);
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+    if (removing) {
+      setUnitCounts((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
   };
 
   const selectAll = () => setSelected(new Set(activeItems.map((i) => i.id)));
-  const clearAll = () => setSelected(new Set());
+  const clearAll = () => {
+    setSelected(new Set());
+    setUnitCounts({});
+  };
+
+  const unitMax = (item) => Math.max(1, unitLabelLimit(item));
+
+  const enableUnits = (item, enabled) => {
+    setUnitCounts((prev) => {
+      const next = { ...prev };
+      if (enabled) next[item.id] = unitMax(item);
+      else delete next[item.id];
+      return next;
+    });
+  };
+
+  const setUnitCount = (item, value) => {
+    const max = unitMax(item);
+    const n = Math.max(1, Math.min(max, Math.floor(Number(value) || 1)));
+    setUnitCounts((prev) => ({ ...prev, [item.id]: n }));
+  };
+
+  const enableUnitsForAllBulk = () => {
+    setUnitCounts((prev) => {
+      const next = { ...prev };
+      selectedBulkItems.forEach((item) => {
+        next[item.id] = unitMax(item);
+      });
+      return next;
+    });
+  };
+
+  const singleLabelForAll = () => setUnitCounts({});
+
+  const allBulkAreUnitWise =
+    selectedBulkItems.length > 0 &&
+    selectedBulkItems.every((item) => Boolean(unitCounts[item.id]));
 
   const print = async () => {
-    if (selectedItems.length === 0) {
+    if (totalLabels === 0) {
       toast.error('Select at least one item to print.');
       return;
     }
     setPrinting(true);
     try {
-      const count = await printQrLabels(selectedItems, state.settings);
+      const count = await printQrLabels(specs, state.settings);
+      const sheets = Math.max(1, Math.ceil(count / LABELS_PER_SHEET));
       toast.success(
-        `${count} label${count === 1 ? '' : 's'} laid out on ${Math.ceil(count / LABELS_PER_SHEET)} A4 sheet${Math.ceil(count / LABELS_PER_SHEET) === 1 ? '' : 's'} — print dialog opened`,
+        `${count} label${count === 1 ? '' : 's'} laid out on ${sheets} A4 sheet${sheets === 1 ? '' : 's'} — print dialog opened`,
       );
     } catch {
       toast.error('Could not prepare the label sheet.');
@@ -165,7 +254,7 @@ export default function LabelSheet() {
       <StickerStyles />
       <PageHeader
         title="QR label sheet"
-        subtitle="Print secure 30 mm QR stickers for every component. All selected labels are placed together on an A4 sheet layout, ready to cut and stick."
+        subtitle="Print secure 30 mm QR stickers for every component. Choose one product label or a unique quantity-wise label for every unit of bulk stock — all placed together on an A4 sheet layout."
         actions={
           <Link to="/admin/inventory" className={buttonClasses({ variant: 'secondary', size: 'md' })}>
             <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Inventory
@@ -178,18 +267,20 @@ export default function LabelSheet() {
           <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-teal-600" aria-hidden="true" />
           <p>
             <span className="font-semibold">New items added.</span> Their signed QR labels are selected
-            and laid out below — review the preview and print the sheet.
+            and laid out below. For bulk stock, tick{' '}
+            <span className="font-semibold">Quantity-wise unique labels</span> to print one unique sticker per
+            unit.
           </p>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,330px)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,340px)_minmax(0,1fr)]">
         {/* ------------------------------------------------------ item picker */}
         <div className="min-w-0">
           <Card>
             <CardHeader
               title="Choose items"
-              subtitle={`${selectedItems.length} of ${activeItems.length} active item${activeItems.length === 1 ? '' : 's'} selected`}
+              subtitle={`${selectedItems.length} of ${activeItems.length} active item${activeItems.length === 1 ? '' : 's'} selected · ${totalLabels} label${totalLabels === 1 ? '' : 's'}`}
               icon={Tag}
             />
             <div className="space-y-3 p-4 pt-3 sm:p-5 sm:pt-3">
@@ -217,6 +308,31 @@ export default function LabelSheet() {
                 </button>
               </div>
 
+              {selectedBulkItems.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-violet-200/70 bg-violet-50/60 px-2.5 py-2">
+                  <span className="inline-flex items-center gap-1.5 px-1 text-[11px] font-semibold text-violet-900">
+                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                    Bulk items:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={enableUnitsForAllBulk}
+                    disabled={allBulkAreUnitWise}
+                    className="inline-flex min-h-[34px] items-center rounded-lg border border-violet-200 bg-white px-2.5 text-[11.5px] font-semibold text-violet-800 transition hover:border-violet-300 hover:bg-violet-50 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    One label per unit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={singleLabelForAll}
+                    disabled={selectedBulkItems.every((item) => !unitCounts[item.id])}
+                    className="inline-flex min-h-[34px] items-center rounded-lg border border-slate-200 bg-white px-2.5 text-[11.5px] font-semibold text-slate-600 transition hover:border-slate-300 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    Single label each
+                  </button>
+                </div>
+              )}
+
               {activeItems.length === 0 ? (
                 <EmptyState
                   icon={QrCode}
@@ -237,39 +353,116 @@ export default function LabelSheet() {
                   No items match “{query.trim()}”.
                 </p>
               ) : (
-                <ul className="max-h-[430px] space-y-1.5 overflow-y-auto pr-0.5">
+                <ul className="max-h-[520px] space-y-1.5 overflow-y-auto pr-0.5">
                   {filteredItems.map((item) => {
                     const checked = selected.has(item.id);
+                    const bulk = item.trackingType === 'bulk';
+                    const limit = bulk ? unitMax(item) : 0;
+                    const unitsOn = bulk && checked && Boolean(unitCounts[item.id]);
+                    const unitCount = unitsOn
+                      ? Math.max(1, Math.min(limit, Math.floor(Number(unitCounts[item.id]) || 1)))
+                      : 0;
+                    const capped = bulk && item.quantityTotal > MAX_UNIT_LABELS;
                     return (
                       <li key={item.id}>
-                        <label
+                        <div
                           className={cn(
-                            'flex min-h-[56px] cursor-pointer items-start gap-3 rounded-xl border px-3 py-2.5 transition',
+                            'rounded-xl border transition',
                             checked
                               ? 'border-blue-200 bg-blue-50/60'
                               : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60',
                           )}
                         >
-                          <Checkbox
-                            checked={checked}
-                            onChange={() => toggle(item.id)}
-                            className="mt-0.5"
-                          />
-                          <span className="min-w-0 flex-1">
-                            <span className="block truncate text-[13px] font-semibold leading-snug text-navy-900">
-                              {item.name}
+                          <label className="flex min-h-[56px] cursor-pointer items-start gap-3 px-3 py-2.5">
+                            <Checkbox
+                              checked={checked}
+                              onChange={() => toggle(item.id)}
+                              className="mt-0.5"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-[13px] font-semibold leading-snug text-navy-900">
+                                {item.name}
+                              </span>
+                              <span className="mt-0.5 block truncate text-[11.5px] text-slate-500">
+                                {item.itemCode} · {item.category}
+                              </span>
+                              <span className="mt-0.5 block truncate text-[11px] text-slate-400">
+                                {item.location || 'Unassigned'}
+                              </span>
                             </span>
-                            <span className="mt-0.5 block truncate text-[11.5px] text-slate-500">
-                              {item.itemCode} · {item.category}
-                            </span>
-                            <span className="mt-0.5 block truncate text-[11px] text-slate-400">
-                              {item.location || 'Unassigned'}
-                            </span>
-                          </span>
-                          <Badge tone={item.trackingType === 'individual' ? 'violet' : 'slate'}>
-                            {item.trackingType === 'individual' ? 'Asset' : 'Bulk'}
-                          </Badge>
-                        </label>
+                            <Badge tone={item.trackingType === 'individual' ? 'violet' : 'slate'}>
+                              {item.trackingType === 'individual' ? 'Asset' : `Bulk · ${item.quantityTotal}`}
+                            </Badge>
+                          </label>
+
+                          {bulk && checked && (
+                            <div className="border-t border-blue-100/90 px-3 pb-3 pt-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-[12px] font-semibold text-navy-900">
+                                  <Checkbox
+                                    checked={unitsOn}
+                                    onChange={(next) => enableUnits(item, next)}
+                                    aria-label={`Quantity-wise unique labels for ${item.name}`}
+                                  />
+                                  <Layers className="h-3.5 w-3.5 text-violet-600" aria-hidden="true" />
+                                  Quantity-wise unique labels
+                                </label>
+                                {unitsOn ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[11px] text-slate-500">Units</span>
+                                    <div className="flex items-center overflow-hidden rounded-lg border border-slate-200 bg-white">
+                                      <button
+                                        type="button"
+                                        onClick={() => setUnitCount(item, unitCount - 1)}
+                                        disabled={unitCount <= 1}
+                                        className="flex h-9 w-9 items-center justify-center text-slate-600 transition hover:bg-slate-50 disabled:opacity-40"
+                                        aria-label={`Decrease unit labels for ${item.name}`}
+                                      >
+                                        <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                      <input
+                                        type="number"
+                                        inputMode="numeric"
+                                        min="1"
+                                        max={limit}
+                                        value={unitCount}
+                                        onChange={(e) => setUnitCount(item, e.target.value)}
+                                        aria-label={`Number of unit-wise labels for ${item.name}`}
+                                        className="h-9 w-11 border-x border-slate-200 bg-white text-center text-[12.5px] font-bold text-navy-900 focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => setUnitCount(item, unitCount + 1)}
+                                        disabled={unitCount >= limit}
+                                        className="flex h-9 w-9 items-center justify-center text-slate-600 transition hover:bg-slate-50 disabled:opacity-40"
+                                        aria-label={`Increase unit labels for ${item.name}`}
+                                      >
+                                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setUnitCount(item, limit)}
+                                      disabled={unitCount >= limit}
+                                      className="inline-flex min-h-[36px] items-center rounded-lg px-2 text-[11.5px] font-semibold text-blue-700 transition hover:bg-blue-100/60 disabled:opacity-40"
+                                    >
+                                      All {limit}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-slate-500">Off · prints 1 product label</span>
+                                )}
+                              </div>
+                              {unitsOn && (
+                                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+                                  Unit 001–{String(unitCount).padStart(3, '0')} · each sticker gets its own QR, seal and
+                                  backup key. All {unitCount} resolve to this item when scanned.
+                                  {capped ? ` Capped at ${MAX_UNIT_LABELS} units per batch.` : ''}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </li>
                     );
                   })}
@@ -285,8 +478,8 @@ export default function LabelSheet() {
             <CardHeader
               title="A4 sheet preview"
               subtitle={
-                selectedItems.length > 0
-                  ? `${selectedItems.length} label${selectedItems.length === 1 ? '' : 's'} · ${sheetCount} A4 sheet${sheetCount === 1 ? '' : 's'}`
+                totalLabels > 0
+                  ? `${totalLabels} label${totalLabels === 1 ? '' : 's'}${unitWiseLabels > 0 ? ` (${unitWiseLabels} unit-wise)` : ''} · ${sheetCount} A4 sheet${sheetCount === 1 ? '' : 's'}`
                   : 'Pick items to build the sheet'
               }
               icon={Layers}
@@ -295,7 +488,7 @@ export default function LabelSheet() {
                   size="md"
                   onClick={print}
                   loading={printing}
-                  disabled={selectedItems.length === 0 || loading}
+                  disabled={totalLabels === 0 || loading}
                 >
                   <Printer className="h-4 w-4" aria-hidden="true" />
                   Print sheet
@@ -306,12 +499,13 @@ export default function LabelSheet() {
               <div className="mb-3 flex flex-wrap items-center gap-2">
                 <Badge tone="blue" dot>30 mm high</Badge>
                 <Badge tone="teal" dot>Auto-width</Badge>
+                {unitWiseLabels > 0 && <Badge tone="violet" dot>{unitWiseLabels} unique unit labels</Badge>}
                 <Badge tone="slate">Up to {LABELS_PER_SHEET} labels per A4</Badge>
               </div>
 
               <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-100/80 p-3 sm:p-4">
                 <div ref={previewRef} className="min-w-0">
-                  {selectedItems.length === 0 ? (
+                  {totalLabels === 0 ? (
                     <EmptyState
                       icon={QrCode}
                       title="No labels selected"
@@ -324,7 +518,9 @@ export default function LabelSheet() {
                         className="h-8 w-8 animate-spin rounded-full border-[3px] border-blue-200 border-t-blue-600"
                         aria-hidden="true"
                       />
-                      <p className="text-[12.5px] text-slate-500">Generating signed QR stickers…</p>
+                      <p className="text-[12.5px] text-slate-500">
+                        Generating {totalLabels} signed QR sticker{totalLabels === 1 ? '' : 's'}…
+                      </p>
                     </div>
                   ) : (
                     <div className="overflow-x-auto">

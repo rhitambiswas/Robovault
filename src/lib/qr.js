@@ -2,10 +2,15 @@ import QRCode from 'qrcode';
 
 // Demo signing secret. When Cloud Functions are connected, token signing and
 // verification move server-side and this file only renders/verifies through it.
+// Kept at v2 so stickers printed before unit-wise labels existed still verify.
 const DEMO_SECRET = 'robovault::demo::qr::v2';
 
 // A4 sticker sheet: two 30 mm-high stickers per row, eight rows per page.
 export const LABELS_PER_SHEET = 16;
+
+// Sanity cap so a huge stock quantity cannot lock up the browser generating
+// thousands of QR bitmaps in one go.
+export const MAX_UNIT_LABELS = 300;
 
 // Ambiguous characters (0/O, 1/I) are left out so backup keys can be read
 // from a damaged or dirty label without guesswork.
@@ -20,12 +25,30 @@ function fnv1a(str, seed = 0x811c9dc5) {
   return hash.toString(16).padStart(8, '0');
 }
 
+/** Unit code printed on quantity-wise stickers, e.g. U003. */
+export function unitCode(unit) {
+  return `U${String(unit).padStart(3, '0')}`;
+}
+
+/** Maximum number of unit-wise labels that can exist for an item. */
+export function unitLabelLimit(item) {
+  if (!item || item.trackingType !== 'bulk') return 0;
+  const qty = Math.floor(Number(item.quantityTotal) || 0);
+  return Math.max(0, Math.min(qty, MAX_UNIT_LABELS));
+}
+
 /**
  * Signature bound to the item id, item code and per-item secret salt.
- * Reissuing an item rotates qrSalt, which immediately invalidates old labels.
+ * When `unit` is given (quantity-wise labels for bulk stock) the signature
+ * also binds the unit number, so every unit sticker is unique and cannot be
+ * swapped with another unit, while still verifying to the same item.
+ * Reissuing an item rotates qrSalt, which immediately invalidates all labels
+ * for that item — shared and unit-wise alike.
  */
-export function signItem(item) {
-  const canonical = `v2|${item.id}|${item.itemCode || ''}|${item.qrSalt || ''}`;
+export function signItem(item, unit = null) {
+  const canonical = unit
+    ? `v3|${item.id}|${item.itemCode || ''}|${item.qrSalt || ''}|${unitCode(unit)}`
+    : `v2|${item.id}|${item.itemCode || ''}|${item.qrSalt || ''}`;
   const a = fnv1a(`${DEMO_SECRET}|${canonical}`);
   const b = fnv1a(`${canonical}|${DEMO_SECRET}`, 0x9e3779b9);
   return `${a}${b}`;
@@ -49,31 +72,42 @@ const grouped = (code) => `${code.slice(0, 4)}-${code.slice(4, 8)}`;
 const normalizeCode = (value) => String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 /** Public, human-readable seal printed on the sticker and shown after scanning. */
-export function sealId(item) {
-  return grouped(humanCode(`seal|${signItem(item)}`));
+export function sealId(item, unit = null) {
+  return grouped(humanCode(`seal|${signItem(item, unit)}`));
 }
 
 /** Recovery key printed on the label so a damaged QR can still be identified. */
-export function recoveryKey(item) {
-  return `BK-${grouped(humanCode(`recovery|${item.id}|${item.qrSalt || ''}`))}`;
+export function recoveryKey(item, unit = null) {
+  const base = `recovery|${item.id}|${item.qrSalt || ''}`;
+  return `BK-${grouped(humanCode(unit ? `${base}|${unitCode(unit)}` : base))}`;
 }
 
-export function qrPayload(item) {
+/**
+ * QR payload. Without a unit it is the shared v2 product sticker; with a unit
+ * it is a v3 unit-wise sticker whose signature, seal and backup key are unique.
+ */
+export function qrPayload(item, unit = null) {
+  if (unit) {
+    return `RVQR|3|${item.id}|${item.itemCode || ''}|${unitCode(unit)}|${signItem(item, unit)}`;
+  }
   return `RVQR|2|${item.id}|${item.itemCode || ''}|${signItem(item)}`;
 }
 
-export function labelMeta(item) {
+export function labelMeta(item, unit = null) {
   return {
-    payload: qrPayload(item),
-    sealId: sealId(item),
-    recoveryKey: recoveryKey(item),
+    payload: qrPayload(item, unit),
+    sealId: sealId(item, unit),
+    recoveryKey: recoveryKey(item, unit),
+    unit: unit || null,
+    unitCode: unit ? unitCode(unit) : null,
   };
 }
 
 /**
- * Verify a scanned QR string. Returns { ok, itemId, item, sealId, reason }.
- * The signature is recomputed from the stored item, so edited, forged or
- * revoked (reissued) labels are rejected.
+ * Verify a scanned QR string. Returns { ok, itemId, item, sealId, recoveryKey,
+ * unit, reason }. The signature is recomputed from the stored item, so edited,
+ * forged or revoked (reissued) labels are rejected. Both the shared v2 label
+ * and unit-wise v3 labels (one per bulk unit) are accepted.
  */
 export function verifyQrPayload(text, findItemById) {
   const raw = String(text || '').trim();
@@ -86,9 +120,25 @@ export function verifyQrPayload(text, findItemById) {
       reason: 'This sticker uses an older QR format. Reissue the label from Inventory and replace it.',
     };
   }
-  if (parts[1] !== '2') return { ok: false, reason: 'Unsupported QR label version.' };
-  if (parts.length !== 5) return { ok: false, reason: 'This QR label is incomplete or has been altered.' };
-  const [, , itemId, itemCode, signature] = parts;
+  if (parts[1] !== '2' && parts[1] !== '3') {
+    return { ok: false, reason: 'Unsupported QR label version.' };
+  }
+  const expectedLen = parts[1] === '3' ? 6 : 5;
+  if (parts.length !== expectedLen) {
+    return { ok: false, reason: 'This QR label is incomplete or has been altered.' };
+  }
+  const [, version, itemId, itemCode] = parts;
+  let unit = null;
+  let signature = parts[4];
+  if (version === '3') {
+    const match = /^U(\d{3})$/.exec(parts[4] || '');
+    const unitNumber = match ? Number(match[1]) : 0;
+    if (!match || unitNumber < 1) {
+      return { ok: false, reason: 'This unit sticker has an invalid unit number and has been altered.' };
+    }
+    unit = unitNumber;
+    signature = parts[5];
+  }
   const item = findItemById(itemId);
   if (!item) return { ok: false, reason: 'The item in this QR code no longer exists.' };
   if ((item.itemCode || '') !== itemCode) {
@@ -97,7 +147,7 @@ export function verifyQrPayload(text, findItemById) {
       reason: 'This label does not match the item’s current record. Reissue the QR label from Inventory.',
     };
   }
-  const expected = signItem(item);
+  const expected = signItem(item, unit);
   if (expected !== signature) {
     return {
       ok: false,
@@ -108,8 +158,10 @@ export function verifyQrPayload(text, findItemById) {
     ok: true,
     itemId: item.id,
     item,
-    sealId: sealId(item),
-    recoveryKey: recoveryKey(item),
+    sealId: sealId(item, unit),
+    recoveryKey: recoveryKey(item, unit),
+    unit,
+    unitCode: unit ? unitCode(unit) : null,
   };
 }
 
@@ -123,10 +175,17 @@ export async function qrDataUrl(payload, size = 260) {
   });
 }
 
+function keyMatches(key, norm) {
+  const clean = normalizeCode(key);
+  return clean === norm || (norm.length === 8 && clean.slice(2) === norm);
+}
+
 /**
  * Manual lookup used when the camera is unavailable or the QR is damaged.
  * Accepts item ID, printed item code, exact item name, or the backup key
- * printed on the sticker (with or without its "BK-" prefix).
+ * printed on the sticker (with or without its "BK-" prefix). Unit-wise
+ * stickers carry their own backup key; that key identifies both the item and
+ * the exact unit.
  */
 export function manualLookup(input, state) {
   const raw = String(input || '').trim();
@@ -148,14 +207,23 @@ export function manualLookup(input, state) {
         : direct.itemCode.toLowerCase() === q
           ? 'item code'
           : 'item name';
-    return { item: direct, by };
+    return { item: direct, by, unit: null };
   }
 
-  const viaKey = inventory.find((i) => {
-    const key = normalizeCode(recoveryKey(i));
-    return key === norm || (norm.length === 8 && key.slice(2) === norm);
-  });
-  return viaKey ? { item: viaKey, by: 'backup key' } : null;
+  // Shared product sticker backup key.
+  for (const item of inventory) {
+    if (keyMatches(recoveryKey(item), norm)) return { item, by: 'backup key', unit: null };
+  }
+
+  // Quantity-wise sticker backup key: search every unit that could have been
+  // printed for bulk-tracked stock.
+  for (const item of inventory) {
+    const limit = unitLabelLimit(item);
+    for (let u = 1; u <= limit; u += 1) {
+      if (keyMatches(recoveryKey(item, u), norm)) return { item, by: 'backup key', unit: u };
+    }
+  }
+  return null;
 }
 
 export function resolveManualCode(input, state) {
@@ -263,6 +331,18 @@ const STICKER_CSS = `
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.rv-label-unit {
+  display: inline-block;
+  margin-right: 0.7mm;
+  padding: 0.25mm 0.9mm;
+  border-radius: 0.8mm;
+  background: #DBEAFE;
+  color: #1D4ED8;
+  font-size: 5.8pt;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  vertical-align: 0.1mm;
 }
 .rv-label-loc { font-weight: 500; color: #64748B; }
 .rv-label-backup {
@@ -372,20 +452,39 @@ export function labelSheetCss() {
 }
 
 /**
+ * Normalise a label spec: either a plain item (shared v2 sticker) or
+ * `{ item, unit }` (unit-wise v3 sticker for one bulk unit).
+ */
+export function normalizeLabelSpec(spec) {
+  if (spec && spec.item) return { item: spec.item, unit: spec.unit || null };
+  return { item: spec, unit: null };
+}
+
+/** Stable React/DOM key for a label entry or spec. */
+export function labelKey(spec) {
+  const { item, unit } = normalizeLabelSpec(spec);
+  return `${item?.id || 'unknown'}:${unit ? `u${unit}` : 'base'}`;
+}
+
+/**
  * Markup for one 30 mm-high sticker. Width (length) grows with the item name
- * and location between 84 mm and 95 mm, so two stickers always fit an A4 row.
+ * and location between 62 mm and 95 mm, so two stickers always fit an A4 row.
+ * Unit-wise stickers print their unit number and carry their own seal and
+ * backup key, so each label on a bulk batch is unique.
  */
 export function labelHtml(entry) {
-  const { item, dataUrl } = entry || {};
+  const { item, dataUrl, unit = null } = entry || {};
   if (!item || !dataUrl) return '';
-  const meta = labelMeta(item);
-  return `<div class="rv-label" data-code="${escapeHtml(item.itemCode)}">
-    <div class="rv-label-qr"><img src="${dataUrl}" alt="QR label for ${escapeHtml(item.itemCode)}" /></div>
+  const meta = entry.meta || labelMeta(item, unit);
+  const unitBadge = meta.unit ? `<span class="rv-label-unit">Unit ${String(meta.unit).padStart(3, '0')}</span>` : '';
+  const altSuffix = meta.unit ? ` unit ${String(meta.unit).padStart(3, '0')}` : '';
+  return `<div class="rv-label" data-code="${escapeHtml(item.itemCode)}"${meta.unit ? ` data-unit="${meta.unitCode}"` : ''}>
+    <div class="rv-label-qr"><img src="${dataUrl}" alt="QR label for ${escapeHtml(item.itemCode)}${altSuffix}" /></div>
     <div class="rv-label-info">
       <div class="rv-label-main">
         <div class="rv-label-top"><span class="rv-label-brand">RoboVault</span><span class="rv-label-secure">&#9670; Secure seal</span></div>
         <div class="rv-label-name">${escapeHtml(item.name)}</div>
-        <div class="rv-label-code">${escapeHtml(item.itemCode)} <span class="rv-label-loc">&#183; ${escapeHtml(item.location || 'Unassigned')}</span></div>
+        <div class="rv-label-code">${unitBadge}${escapeHtml(item.itemCode)} <span class="rv-label-loc">&#183; ${escapeHtml(item.location || 'Unassigned')}</span></div>
       </div>
       <div class="rv-label-foot">
         <div class="rv-label-backup">Backup key <b>${meta.recoveryKey}</b></div>
@@ -396,12 +495,19 @@ export function labelHtml(entry) {
   </div>`;
 }
 
-export async function buildLabelEntries(items = []) {
+export async function buildLabelEntries(specs = []) {
   return Promise.all(
-    items.map(async (item) => ({
-      item,
-      dataUrl: await qrDataUrl(qrPayload(item), 480),
-    })),
+    specs.map(async (spec) => {
+      const { item, unit } = normalizeLabelSpec(spec);
+      const meta = labelMeta(item, unit);
+      return {
+        key: labelKey({ item, unit }),
+        item,
+        unit,
+        meta,
+        dataUrl: await qrDataUrl(meta.payload, 480),
+      };
+    }),
   );
 }
 
@@ -417,8 +523,8 @@ export function chunkLabels(entries = [], perSheet = LABELS_PER_SHEET) {
  * Full printable A4 document containing every sticker, paged 16 per sheet.
  * Exported separately from printing so it can be inspected or tested.
  */
-export async function buildLabelSheetHtml(items = [], settings = {}) {
-  const entries = await buildLabelEntries(items);
+export async function buildLabelSheetHtml(specs = [], settings = {}) {
+  const entries = await buildLabelEntries(specs);
   const pages = chunkLabels(entries, LABELS_PER_SHEET);
   const body = pages
     .map(
@@ -431,11 +537,21 @@ export async function buildLabelSheetHtml(items = [], settings = {}) {
 
 /**
  * Print stickers through a hidden iframe (avoids popup blockers and works on
- * mobile). Every item lands in the same A4 sheet layout, 16 labels per page.
+ * mobile). `specs` accepts plain items (one shared sticker each) or
+ * `{ item, unit }` objects (unique unit-wise stickers), 16 labels per page.
  */
-export async function printQrLabels(items, settings = {}) {
-  if (!items || items.length === 0) return 0;
-  const html = await buildLabelSheetHtml(items, settings);
+export async function printQrLabels(specs, settings = {}) {
+  if (!specs || specs.length === 0) return 0;
+  const entries = await buildLabelEntries(specs);
+  if (entries.length === 0) return 0;
+  const pages = chunkLabels(entries, LABELS_PER_SHEET);
+  const body = pages
+    .map(
+      (page) =>
+        `<section class="rv-sheet">${page.map((entry) => labelHtml(entry, settings)).join('')}</section>`,
+    )
+    .join('');
+  const html = `<!doctype html><html><head><meta charset="utf-8" /><title>RoboVault — QR label sheet</title><style>${STICKER_CSS}</style></head><body>${body}</body></html>`;
 
   const existing = document.getElementById('rv-print-frame');
   if (existing) existing.remove();
@@ -489,5 +605,5 @@ export async function printQrLabels(items, settings = {}) {
     /* print dialog cancelled or blocked */
   }
   setTimeout(() => frame.remove(), 60000);
-  return items.length;
+  return entries.length;
 }

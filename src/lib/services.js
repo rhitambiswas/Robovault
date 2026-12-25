@@ -1,6 +1,6 @@
 import { getState, mutate } from './store';
 import { allocationStatus, activeAllocationsFor } from './metrics';
-import { fsSet, fsSetSettings, fsUpdate } from './firestoreSync';
+import { fsDelete, fsSet, fsSetSettings, fsUpdate } from './firestoreSync';
 import { uid } from './utils';
 import { DEMO_PASSWORD } from './seed';
 
@@ -270,15 +270,117 @@ export function reissueItemQr(itemId, actor) {
   return { ok: true, item: updated };
 }
 
+/**
+ * Permanently delete an inventory item. Deliberately strict:
+ *  - only administrators,
+ *  - every allocated unit must already be returned,
+ *  - the caller must type the item name exactly (the UI blocks copy/paste).
+ * Historical allocations, returns and purchases keep their stored itemName /
+ * item snapshot so the audit trail is never broken by a deletion.
+ */
+export function deleteItem(itemId, confirmation = {}, actor) {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can delete inventory.' };
+  const state = getState();
+  const item = state.inventory.find((i) => i.id === itemId);
+  if (!item) return { ok: false, error: 'Item not found.' };
+  const active = activeAllocationsFor(state.allocations, { itemId });
+  if (active.length > 0) {
+    const units = active.reduce((sum, a) => sum + a.quantity, 0);
+    return {
+      ok: false,
+      error: `${units} ${item.unit} still allocated to ${active.length} recipient${active.length === 1 ? '' : 's'}. Process those returns before deleting ${item.name}.`,
+    };
+  }
+  const typed = String(confirmation?.confirmName ?? '').trim();
+  if (!typed) return { ok: false, error: 'Type the item name to confirm deletion.' };
+  if (typed !== item.name) {
+    return { ok: false, error: 'The typed name does not match the item name exactly. Nothing was deleted.' };
+  }
+  fsDelete('inventory', itemId);
+  mutate((s) => ({
+    ...s,
+    inventory: s.inventory.filter((it) => it.id !== itemId),
+    logs: addLog(s, {
+      type: 'inventory',
+      action: 'Item deleted',
+      detail: `${item.name} (${item.itemCode}) was permanently deleted from inventory by ${actorName(actor)}.`,
+      actorName: actorName(actor),
+    }),
+  }));
+  return { ok: true, item };
+}
+
 // ------------------------------------------------------------ allocations
-export function allocateItem({ itemId, participantId, quantity, expectedReturnAt, notes }, actor) {
+/** True when an allocation was made to someone outside the team roster. */
+export function isOutsideRecipient(allocation) {
+  return allocation?.recipientType === 'external';
+}
+
+/**
+ * Normalised recipient details for display in Scanner, Allocations, Returns
+ * and item details. Works for both team participants and outside members.
+ */
+export function recipientOf(allocation) {
+  if (!allocation) {
+    return { type: 'participant', label: 'Team participant', name: 'Unknown', team: '', contact: '', idNumber: '' };
+  }
+  if (isOutsideRecipient(allocation)) {
+    return {
+      type: 'external',
+      label: 'Outside team',
+      name: allocation.externalName || allocation.participantName || 'Outside member',
+      team: allocation.externalTeam || '',
+      contact: allocation.externalContact || '',
+      idNumber: allocation.externalId || '',
+    };
+  }
+  return {
+    type: 'participant',
+    label: 'Team participant',
+    name: allocation.participantName || 'Unknown',
+    team: '',
+    contact: '',
+    idNumber: '',
+  };
+}
+
+/**
+ * Allocate stock to a team participant (by participantId) or to an outside
+ * team member (recipientType: 'external' + external: { name, team, contact, idNumber }).
+ */
+export function allocateItem(
+  { itemId, participantId, recipientType, external, quantity, expectedReturnAt, notes },
+  actor,
+) {
   if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can allocate equipment.' };
   const state = getState();
   const item = state.inventory.find((i) => i.id === itemId);
-  const participant = state.users.find((u) => u.id === participantId && u.role === 'participant');
   if (!item || item.archived) return { ok: false, error: 'Item is not available for allocation.' };
-  if (!participant) return { ok: false, error: 'Select a participant.' };
-  if (!participant.active) return { ok: false, error: 'This participant account is deactivated.' };
+
+  const outside = recipientType === 'external' || Boolean(external);
+  let recipient;
+  if (outside) {
+    const name = String(external?.name || '').trim();
+    const team = String(external?.team || '').trim();
+    const contact = String(external?.contact || '').trim();
+    const idNumber = String(external?.idNumber || '').trim();
+    if (name.length < 2) return { ok: false, error: 'Enter the outside member’s full name.' };
+    if (name.length > 80) return { ok: false, error: 'Keep the outside member’s name under 80 characters.' };
+    if (team.length < 2) return { ok: false, error: 'Enter their team, college or organisation.' };
+    if (team.length > 80) return { ok: false, error: 'Keep the team or organisation under 80 characters.' };
+    if (contact.length < 5 || !/[0-9@]/.test(contact)) {
+      return { ok: false, error: 'Enter a valid phone number or email so the item can be traced back.' };
+    }
+    if (contact.length > 80) return { ok: false, error: 'Keep the contact under 80 characters.' };
+    if (idNumber.length > 40) return { ok: false, error: 'Keep the ID / roll number under 40 characters.' };
+    recipient = { external: true, name, team, contact, idNumber, participantId: null };
+  } else {
+    const participant = state.users.find((u) => u.id === participantId && u.role === 'participant');
+    if (!participant) return { ok: false, error: 'Select a participant.' };
+    if (!participant.active) return { ok: false, error: 'This participant account is deactivated.' };
+    recipient = { external: false, name: participant.name, participantId: participant.id };
+  }
+
   const qty = Math.floor(Number(quantity) || 0);
   if (qty < 1) return { ok: false, error: 'Quantity must be at least 1.' };
   if (qty > item.quantityAvailable) {
@@ -293,8 +395,17 @@ export function allocateItem({ itemId, participantId, quantity, expectedReturnAt
     id: uid('alc'),
     itemId: item.id,
     itemName: item.name,
-    participantId: participant.id,
-    participantName: participant.name,
+    recipientType: recipient.external ? 'external' : 'participant',
+    participantId: recipient.participantId,
+    participantName: recipient.name,
+    ...(recipient.external
+      ? {
+        externalName: recipient.name,
+        externalTeam: recipient.team,
+        externalContact: recipient.contact,
+        externalId: recipient.idNumber,
+      }
+      : {}),
     quantity: qty,
     allocatedAt: nowIso(),
     expectedReturnAt: due.toISOString(),
@@ -313,13 +424,17 @@ export function allocateItem({ itemId, participantId, quantity, expectedReturnAt
     };
     fsSet('inventory', item.id, nextItem);
     fsSet('allocations', created.id, created);
-    let notifications = addNotification(s, {
-      audience: participant.id,
-      title: 'Equipment allocated',
-      body: `${qty} × ${item.name} was allocated to you. Due ${due.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}.`,
-      type: 'success',
-      link: '/app/equipment',
-    });
+    // Outside members do not have a RoboVault login, so only team participants
+    // receive an in-app notification.
+    let notifications = recipient.participantId
+      ? addNotification(s, {
+        audience: recipient.participantId,
+        title: 'Equipment allocated',
+        body: `${qty} × ${item.name} was allocated to you. Due ${due.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}.`,
+        type: 'success',
+        link: '/app/equipment',
+      })
+      : s.notifications;
     if (nextItem.quantityAvailable <= nextItem.minStock) {
       notifications = addNotification({ ...s, notifications }, {
         audience: 'admin',
@@ -329,6 +444,7 @@ export function allocateItem({ itemId, participantId, quantity, expectedReturnAt
         link: '/admin/inventory',
       });
     }
+    const recipientNote = recipient.external ? ` (outside team · ${recipient.team})` : '';
     return {
       ...s,
       inventory: s.inventory.map((it) => (it.id === item.id ? nextItem : it)),
@@ -336,13 +452,13 @@ export function allocateItem({ itemId, participantId, quantity, expectedReturnAt
       notifications,
       logs: addLog(s, {
         type: 'allocation',
-        action: 'Item allocated',
-        detail: `${qty} × ${item.name} allocated to ${participant.name}.`,
+        action: recipient.external ? 'Item allocated to outside member' : 'Item allocated',
+        detail: `${qty} × ${item.name} allocated to ${recipient.name}${recipientNote}.`,
         actorName: actorName(actor),
       }),
     };
   });
-  return { ok: true, allocation: created, item };
+  return { ok: true, allocation: created, item, outside };
 }
 
 /**
@@ -419,13 +535,15 @@ export function processReturn({ allocationId, quantity, condition = 'good', note
       }
       return r;
     });
-    const notifications = addNotification(s, {
-      audience: allocation.participantId,
-      title: 'Return processed',
-      body: `${qty} × ${allocation.itemName} marked as returned (${condition.replace('_', ' ')} condition).`,
-      type: 'success',
-      link: '/app/history',
-    });
+    const notifications = allocation.participantId
+      ? addNotification(s, {
+        audience: allocation.participantId,
+        title: 'Return processed',
+        body: `${qty} × ${allocation.itemName} marked as returned (${condition.replace('_', ' ')} condition).`,
+        type: 'success',
+        link: '/app/history',
+      })
+      : s.notifications;
     return {
       ...s,
       allocations,

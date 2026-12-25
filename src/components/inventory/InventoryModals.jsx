@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  AlertTriangle,
   Archive,
   Boxes,
+  CheckCircle2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Hash,
   KeyRound,
   Layers,
@@ -14,8 +18,10 @@ import {
   QrCode,
   RefreshCcw,
   RotateCcw,
+  ShieldAlert,
   ShieldCheck,
   Tag,
+  Trash2,
   Wrench,
 } from 'lucide-react';
 import {
@@ -32,9 +38,15 @@ import {
 import { useStore } from '../../lib/store';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
-import { createItem, reissueItemQr, updateItem } from '../../lib/services';
-import { itemStatus, visibleAllocations } from '../../lib/metrics';
-import { labelMeta, printQrLabels, qrDataUrl, qrPayload } from '../../lib/qr';
+import {
+  createItem,
+  deleteItem,
+  isOutsideRecipient,
+  reissueItemQr,
+  updateItem,
+} from '../../lib/services';
+import { activeAllocationsFor, itemStatus, visibleAllocations } from '../../lib/metrics';
+import { labelMeta, printQrLabels, qrDataUrl, qrPayload, unitLabelLimit } from '../../lib/qr';
 import { StickerPreview, useLabelEntries } from './QrSticker';
 import {
   STATUS_META,
@@ -344,7 +356,7 @@ export function ItemFormModal({ open, onClose, item = null }) {
 
 /* --------------------------------------------------------- item details */
 
-export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArchive, onRestore }) {
+export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArchive, onRestore, onDelete }) {
   const state = useStore();
   const status = itemStatus(item);
   const statusMeta = STATUS_META[status] || STATUS_META.available;
@@ -363,7 +375,7 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
       size="lg"
       footer={
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button variant="secondary" size="md" onClick={() => onShowQr(item)} className="flex-1 sm:flex-none">
               <QrCode className="h-4 w-4" aria-hidden="true" /> QR label
             </Button>
@@ -374,6 +386,11 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
             ) : (
               <Button variant="dangerSoft" size="md" onClick={() => onArchive(item)} className="flex-1 sm:flex-none">
                 <Archive className="h-4 w-4" aria-hidden="true" /> Archive
+              </Button>
+            )}
+            {onDelete && (
+              <Button variant="dangerSoft" size="md" onClick={() => onDelete(item)} className="flex-1 sm:flex-none">
+                <Trash2 className="h-4 w-4" aria-hidden="true" /> Delete
               </Button>
             )}
           </div>
@@ -467,9 +484,12 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
                 return (
                   <li key={a.id} className="flex items-center gap-3 px-3.5 py-3">
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[13px] font-semibold text-navy-900">{a.participantName}</p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="truncate text-[13px] font-semibold text-navy-900">{a.participantName}</p>
+                        {isOutsideRecipient(a) && <Badge tone="violet">Outside team</Badge>}
+                      </div>
                       <p className="text-xs text-slate-500">
-                        {a.quantity} {item.unit} · due {formatDateShort(a.expectedReturnAt)}
+                        {isOutsideRecipient(a) && a.externalTeam ? `${a.externalTeam} · ` : ''}{a.quantity} {item.unit} · due {formatDateShort(a.expectedReturnAt)}
                       </p>
                     </div>
                     <Badge tone={meta.tone}>{meta.label}</Badge>
@@ -479,6 +499,222 @@ export function ItemDetailsModal({ item, open, onClose, onEdit, onShowQr, onArch
             </ul>
           )}
         </div>
+      </div>
+    </Modal>
+  );
+}
+
+/* --------------------------------------------------------- secure delete */
+
+/**
+ * High-friction delete confirmation. The admin must hand-type the exact item
+ * name; copy, cut, paste, drag-drop and the context menu are all blocked, and
+ * the name shown as the target cannot be selected or copied. The confirm
+ * button only unlocks on an exact, case-sensitive match (the service layer
+ * re-validates the typed name, admin role and allocation state).
+ */
+export function SecureDeleteModal({ item, open, onClose, onDeleted }) {
+  const state = useStore();
+  const { user } = useAuth();
+  const toast = useToast();
+  const live = item ? state.inventory.find((i) => i.id === item.id) || null : null;
+  const [typed, setTyped] = useState('');
+  const [error, setError] = useState('');
+  const [blockedNote, setBlockedNote] = useState('');
+  const [showTarget, setShowTarget] = useState(true);
+
+  useEffect(() => {
+    if (!open) return;
+    setTyped('');
+    setError('');
+    setBlockedNote('');
+    setShowTarget(true);
+  }, [open, item?.id]);
+
+  if (!live) return null;
+
+  const active = activeAllocationsFor(state.allocations, { itemId: live.id });
+  const activeUnits = active.reduce((sum, a) => sum + a.quantity, 0);
+  const blockedByAllocation = active.length > 0;
+  const matches = typed.trim().length > 0 && typed === live.name;
+  const canDelete = matches && !blockedByAllocation;
+  const close = () => {
+    setTyped('');
+    setError('');
+    setBlockedNote('');
+    onClose?.();
+  };
+
+  const blockClipboard = (action) => (event) => {
+    event.preventDefault();
+    const verb = { paste: 'Pasting', copy: 'Copying', cut: 'Cutting', drop: 'Dropping text' }[action] || 'That action';
+    setBlockedNote(`${verb} is disabled for security. Type the item name by hand.`);
+  };
+
+  const onKeyDown = (event) => {
+    const mod = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (mod && ['v', 'x', 'c'].includes(key)) {
+      event.preventDefault();
+      setBlockedNote('Copy, paste and cut shortcuts are disabled for security. Type the item name by hand.');
+      return;
+    }
+    if (event.key === 'Insert' && (event.shiftKey || event.ctrlKey)) {
+      event.preventDefault();
+      setBlockedNote('Pasting is disabled for security. Type the item name by hand.');
+    }
+  };
+
+  const confirm = () => {
+    if (!canDelete) return;
+    const res = deleteItem(live.id, { confirmName: typed }, user);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    toast.success(`${live.name} permanently deleted from inventory`);
+    onDeleted?.(live);
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={close}
+      title="Delete inventory item permanently?"
+      description={`${live.name} · ${live.itemCode}`}
+      size="md"
+      footer={
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button variant="secondary" onClick={close} className="w-full sm:w-auto">
+            Cancel, keep item
+          </Button>
+          <Button variant="danger" onClick={confirm} disabled={!canDelete} className="w-full sm:w-auto">
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            Delete permanently
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <div className="flex items-start gap-3 rounded-2xl border border-rose-200/80 bg-rose-50/70 px-3.5 py-3 text-[13px] leading-relaxed text-rose-900">
+          <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" aria-hidden="true" />
+          <div>
+            <p className="font-semibold">This action cannot be undone.</p>
+            <p className="mt-0.5 text-[12.5px]">
+              {live.quantityAvailable} {live.unit} in stock will be removed from RoboVault, its QR stickers will stop
+              verifying, and it disappears from inventory, label sheets and allocations. Past allocation, return and
+              purchase history is kept for the audit trail.
+            </p>
+          </div>
+        </div>
+
+        {blockedByAllocation && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50/80 px-3.5 py-3 text-[12.5px] leading-relaxed text-amber-900"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              <span className="font-semibold">
+                {activeUnits} {live.unit} still allocated to {active.length} {active.length === 1 ? 'person' : 'people'}.
+              </span>{' '}
+              Process those returns first (QR Scanner or Allocations), then come back to delete this item.
+            </span>
+          </div>
+        )}
+
+        <div>
+          <p className="text-[13px] text-slate-600">
+            To confirm, type this item name <span className="font-semibold text-navy-900">exactly</span> — capital
+            letters, spaces and symbols included:
+          </p>
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3">
+            <code
+              aria-label={`Item name to type: ${live.name}`}
+              className={cn(
+                'select-none break-all font-mono text-[15px] font-bold text-navy-900 transition',
+                !showTarget && 'blur-[6px]',
+              )}
+              onCopy={(e) => e.preventDefault()}
+              onCut={(e) => e.preventDefault()}
+              onContextMenu={(e) => e.preventDefault()}
+              onDragStart={(e) => e.preventDefault()}
+            >
+              {live.name}
+            </code>
+            <button
+              type="button"
+              onClick={() => setShowTarget((v) => !v)}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-white hover:text-navy-900"
+              aria-label={showTarget ? 'Hide item name' : 'Show item name'}
+              title={showTarget ? 'Hide item name' : 'Show item name'}
+            >
+              {showTarget ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+
+        <Field
+          label="Type the item name"
+          htmlFor="delete-confirm-name"
+          hint="Copy, paste, cut and drag-drop are blocked. The delete button unlocks only when the name matches exactly."
+          error={
+            typed.length > 0 && typed !== live.name
+              ? 'Not an exact match yet — check capitals, spaces and spelling.'
+              : undefined
+          }
+        >
+          <Input
+            id="delete-confirm-name"
+            name="rv-delete-confirm-no-autofill"
+            value={typed}
+            onChange={(e) => {
+              setTyped(e.target.value);
+              setError('');
+              if (blockedNote) setBlockedNote('');
+            }}
+            onPaste={blockClipboard('paste')}
+            onCopy={blockClipboard('copy')}
+            onCut={blockClipboard('cut')}
+            onDrop={blockClipboard('drop')}
+            onDragStart={(e) => e.preventDefault()}
+            onContextMenu={(e) => e.preventDefault()}
+            onKeyDown={onKeyDown}
+            placeholder="Type the name here, do not paste"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            maxLength={120}
+          />
+        </Field>
+
+        {blockedNote && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium leading-relaxed text-amber-900"
+          >
+            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {blockedNote}
+          </div>
+        )}
+
+        {matches && !blockedByAllocation && (
+          <p className="flex items-center gap-2 rounded-xl bg-teal-50 px-3.5 py-2.5 text-xs font-semibold text-teal-800">
+            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+            Name matches. “Delete permanently” is now unlocked.
+          </p>
+        )}
+
+        {error && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-xl bg-rose-50 px-3.5 py-3 text-[13px] font-medium leading-relaxed text-rose-700"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            {error}
+          </div>
+        )}
       </div>
     </Modal>
   );
@@ -620,6 +856,26 @@ export function QrCodeModal({ item, open, onClose }) {
             <Layers className="h-4 w-4" aria-hidden="true" /> Label sheet
           </Button>
         </div>
+
+        {liveItem.trackingType === 'bulk' && (
+          <Button
+            variant="outline"
+            className="mt-2 w-full"
+            onClick={() => {
+              onClose();
+              navigate(`/admin/labels?items=${liveItem.id}&units=full`);
+            }}
+          >
+            <Layers className="h-4 w-4" aria-hidden="true" />
+            Quantity-wise labels — one per unit ({Math.max(1, unitLabelLimit(liveItem))})
+          </Button>
+        )}
+        {liveItem.trackingType === 'bulk' && (
+          <p className="mt-2 text-center text-[11.5px] leading-relaxed text-slate-500">
+            Shown above is the shared product sticker. Unit-wise labels print one sticker per unit, each with its own
+            QR code, seal and backup key, all linked to this item.
+          </p>
+        )}
 
         <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-amber-200/70 bg-amber-50/60 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-[12px] leading-relaxed text-amber-900">
